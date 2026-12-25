@@ -6,6 +6,9 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 
+[project.scripts]
+pypatcher = "py_patcher.__main__:main"
+
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
@@ -15,6 +18,10 @@ packages = ["src/py_patcher"]
 
 [dependency-groups]
 test = ["pytest>=8"]
+
+[tool.uv]
+# Without this, `uvx --from .` goes on with the old code after a change.
+cache-keys = [{ file = "pyproject.toml" }, { file = "src/**/*.py" }]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

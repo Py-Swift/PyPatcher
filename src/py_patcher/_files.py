@@ -3,17 +3,17 @@
 from __future__ import annotations
 
 import io
-import os
-import shutil
-import tempfile
+import re
+import stat
 import tokenize
 from collections.abc import Iterator
-from contextlib import contextmanager
+from functools import partial
 from pathlib import Path
 
 from ._cython import Cython
-from ._errors import PatchError
+from ._errors import PatchError, in_words
 from ._patcher import Patcher
+from ._writing import Copy, fill_code, is_in, is_same, mode_of, write
 
 PYTHON = (".py", ".pyi")
 CYTHON = (".pyx", ".pxd", ".pxi")
@@ -22,14 +22,19 @@ CYTHON = (".pyx", ".pxd", ".pxi")
 def patch_folder(patches: str | Path, source: str | Path, out: str | Path) -> list[Path]:
     """Patches the files in ``source`` that have a patch file at the same path in ``patches``.
 
-    The results go to the same paths in ``out``, which can be ``source`` itself.
-    If any patch fails, nothing is written and the PatchError lists every
-    failure. Returns the paths of the patched and added files, inside of ``out``.
+    ``out`` becomes a copy of all that is in ``source``, with the patched files. What else is
+    there already stays. If it's ``source`` itself, only the patched files are written.
+
+    If any patch fails, nothing is written and the PatchError lists every failure. Returns the
+    paths of the patched and added files, inside of ``out``.
     """
     patches, source, out = Path(patches), Path(source), Path(out)
     for folder in (patches, source):
-        if not folder.is_dir():
-            raise PatchError("not a folder", str(folder))
+        with in_words(folder, "read"):
+            if not stat.S_ISDIR(mode_of(folder)):
+                raise PatchError("not a folder", str(folder))
+    if not is_same(source, out):
+        _check_out(out, source, patches)
     results: dict[Path, str] = {}
     errors: list[PatchError] = []
     for patch in patch_files(patches):
@@ -43,11 +48,28 @@ def patch_folder(patches: str | Path, source: str | Path, out: str | Path) -> li
                 results[path] = code
     if errors:
         raise PatchError("\n".join(map(str, errors)))
-    _write(
-        {out / path: code for path, code in results.items()},
-        {out / path: source / path if (source / path).is_file() else patches / path for path in results},
-    )
+    copy = Copy(source, out)
+    places: dict[Path, Path] = {}
+    for path in results:
+        if (other := places.setdefault(copy.place(path), path)) != path:
+            raise PatchError(f"this is for the same file as {patches / other}", str(patches / path))
+    files = copy.files({place: results[path] for place, path in places.items()})
+    for place, path in places.items():
+        like = source / path if (source / path).is_file() else patches / path
+        files[place] = partial(fill_code, results[path], like)
+    write(files)
     return list(results)
+
+
+def _check_out(out: Path, source: Path, patches: Path) -> None:
+    """A copy has many files, so they shouldn't get between others."""
+    if is_in(out, patches):
+        message = "this is in the folder of the patch files, so the result would be patch files too. Use another folder"
+        raise PatchError(message, str(out))
+    for folder in (source, patches):
+        if is_in(folder, out):
+            message = f"{folder} is in this folder, so a copy could overwrite other files here. Use a new folder"
+            raise PatchError(message, str(out))
 
 
 def patch_files(folder: Path) -> list[Path]:
@@ -60,12 +82,12 @@ def _files_in(folder: Path, outside: tuple[Path, ...] = ()) -> Iterator[Path]:
     real = folder.resolve()
     if real in outside:  # it's a link to a folder that it is in
         return
-    with _in_words(folder, "read"):
-        paths = [(path, path.is_dir()) for path in folder.iterdir()]
-    for path, is_folder in paths:
-        if is_folder:
+    with in_words(folder, "read"):
+        paths = [(path, mode_of(path)) for path in folder.iterdir()]
+    for path, mode in paths:
+        if stat.S_ISDIR(mode):
             yield from _files_in(path, (*outside, real))
-        elif path.is_file():
+        elif stat.S_ISREG(mode):
             yield path
         elif path.is_symlink() and not path.name.startswith("."):  # editors have links like `.#a.py`
             raise PatchError(f"this link leads nowhere, there is no {path.readlink()}", str(path))
@@ -73,10 +95,12 @@ def _files_in(folder: Path, outside: tuple[Path, ...] = ()) -> Iterator[Path]:
 
 def _patched(patch: Path, original: Path) -> str | None:
     """The code of a patched file, None if the patch file has nothing in it."""
-    with _in_words(original, "read"):
-        is_there = original.is_file()
+    with in_words(original, "read"):
+        is_there = stat.S_ISREG(mode_of(original))
     code = _read(original) if is_there else None
     text = _read(patch)
+    if code and re.search(r"(?m)^from py_patcher import \*", code):
+        raise PatchError("this is a patch file itself. The folder with the patches comes first", str(original))
     try:
         patcher = Patcher(code, text, str(original), str(patch), cython=patch.suffix in CYTHON)
         return None if patcher.is_empty and is_there else patcher.run()
@@ -87,17 +111,8 @@ def _patched(patch: Path, original: Path) -> str | None:
         raise
 
 
-@contextmanager
-def _in_words(path: Path, done: str) -> Iterator[None]:
-    """Raise a PatchError if a file can't be ``done``, like "read"."""
-    try:
-        yield
-    except OSError as error:
-        raise PatchError(f"can't be {done}: {error.strerror or error}", str(path)) from None
-
-
 def _read(path: Path) -> str:
-    with _in_words(path, "read"):
+    with in_words(path, "read"):
         data = path.read_bytes()
     try:
         if path.suffix in CYTHON:
@@ -107,30 +122,3 @@ def _read(path: Path) -> str:
         return data.decode(encoding)
     except (SyntaxError, LookupError, UnicodeDecodeError) as error:
         raise PatchError(f"can't be read as text: {error}", str(path)) from None
-
-
-def _write(files: dict[Path, str], like: dict[Path, Path]) -> None:
-    """Writes files, each with the permissions of another one. If one of them can't be written, none is.
-
-    New files take the place of the old ones, instead of being written into them:
-    uv links the files of an environment to its cache, and writing into one
-    would patch every other environment too.
-    """
-    written: dict[Path, str] = {}
-    try:
-        for path, code in files.items():
-            with _in_words(path, "written"):
-                path.parent.mkdir(parents=True, exist_ok=True)
-                if path.is_dir():
-                    raise PatchError("can't be written, because it's a folder", str(path))
-                handle, written[path] = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
-                with os.fdopen(handle, "wb") as file:
-                    file.write(code.encode())
-                shutil.copymode(like[path], written[path])
-        for path in files:
-            with _in_words(path, "written"):
-                os.replace(written[path], path)
-                del written[path]
-    finally:
-        for temporary in written.values():
-            os.unlink(temporary)

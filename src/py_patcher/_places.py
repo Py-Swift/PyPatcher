@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import ast
-import builtins
 import re
 from collections.abc import Iterator
+from functools import cached_property
 from itertools import product
 from typing import Any, NamedTuple
 
-from ._effects import Effects, used_later, uses_itself
+from ._calls import Calls
+from ._effects import Effects, filled, used_later, uses_itself
 from ._errors import PatchError, in_lines
 from ._match import fits
 from ._statements import (
@@ -17,18 +18,23 @@ from ._statements import (
     SCOPES,
     TRY,
     Path,
+    bound_by,
     imports_like,
     inner_statements,
     is_declaration,
     leaves,
     names_set,
     origins,
+    path_of,
     runs,
     set_by,
     targets,
 )
 from ._steps import CODE, EDIT, IMPORT, NAMED, NEW, REST, Step, Steps
 from ._tree import CIMPORT, DEFINITIONS, after_docstring, blocks, hole, import_source, only_header
+
+#: What stands for any name of a file: one from a ``from x import *``, and one that an ``exec()`` gives a value.
+_STAR, _EXEC = "*", "exec()"
 
 
 class Bound(NamedTuple):
@@ -43,8 +49,9 @@ class Places:
 
     It goes right below what the patch has above it, or else right above what is below it. If the
     patch has nothing around it that is there, it goes below what sets the thing that it changes, or
-    to the end. Functions, classes, imports and edits are found by what they say, wherever they are,
-    so they count less than other code. New code always goes below what it needs.
+    to the end. A new constant goes below the imports then. Functions, classes, imports and edits are
+    found by what they say, wherever they are, so they count less than other code. New code always
+    goes below what it needs, and above what needs it.
 
     A place is a number: how many of the old statements are above it.
     """
@@ -53,26 +60,51 @@ class Places:
         self.steps = steps
         self.new = [step for step in steps.all if step.new]
         self.effects = steps.effects
+        self.always_there = steps.original.language.always_there
         self.old = list(steps.block)  #: the block without the new code
         self._given: dict[str, list[int]] = {}  #: which statements give something a value
         self._declared: dict[str, int] = {}  #: the places below the declarations
-        self._lacking: dict[str, int] = {}  #: the first one that needs a name for which there is no value any more
-        self._highest: dict[Step, Bound] = {}  #: how far down new code can go, because of the old code
+        self._lacking: dict[str, int] = {}  #: the first one that needs a name for which only new code has a value
+        self._unclear: dict[str, int] = {}  #: the same for a name that can be from a `from x import *` or an `exec()`
+        self._tested: set[str] = set()  #: the names like that which it can do without, like with an `except NameError`
+        self._zero: dict[str, int] = {}  #: the first one that uses a C variable before anything gives that a value
+        self._highest: dict[tuple[Step, bool], Bound] = {}  #: how far down new code can go, because of the old code
+        self._used_in_calls: dict[Step, set[str]] = {}  #: what functions use that new code calls
         steps.changed()
         steps.look_up_places()
+        never_had: dict[str, int] = {}
+        always_needed: dict[str, int] = {}
+        in_c = {name for node in self.old for name in self._declares(node)}
+        declared = [node for node in (*self.old, *inner_statements(self.old)) if is_declaration(node)] if in_c else []
+        #: The C arrays and the like without a value. These get one by setting a part of them.
+        self._arrays = {name for node in declared if steps.original.language.has_room(node) for name in set_by(node)}
         for at, node in enumerate(self.old):
             effects = self.effects(node)
-            for name in effects.needs - self._given.keys() - steps.missing.get(node, set()) - steps.known:
-                self._lacking.setdefault(name, at)
-            for name in effects.gives:
+            for name in effects.needs - self._given.keys() - steps.known - self._filled(node):
+                had_none = name in steps.missing.get(node, ())
+                (self._zero if name in in_c else never_had if had_none else self._lacking).setdefault(name, at)
+                if had_none and name in effects.always_needs:
+                    always_needed.setdefault(name, at)
+            for name in self._gives(node):
                 self._given.setdefault(name, []).append(at)
-            if is_declaration(node):
-                self._declared |= dict.fromkeys(effects.sets, at + 1)
+            self._declared |= dict.fromkeys(self._declares(node) | (effects.sets - effects.gives), at + 1)
+        for name, at in never_had.items():
+            if not self._is_only_new(name):
+                continue
+            if self._stars(at) or _STAR in steps.known:
+                self._unclear[name] = at
+            elif name in always_needed:
+                self._lacking[name] = min(always_needed[name], self._lacking.get(name, at))
+            else:
+                self._tested.add(name)
+        if steps.original.is_stub:
+            self._lacking.clear()
 
     def put_in(self) -> None:
         for step in reversed(self.new):  # most of the code that has to be below it is further down
             self._high(step)
         for step in sorted(self.new, key=self._turn):
+            self._check_uses_old(step)
             step.at = self._place_for_import(step) if self._is_import(step) else self._place(step)
         block = self.steps.block
         block.clear()
@@ -98,13 +130,40 @@ class Places:
 
     def _place(self, step: Step) -> int:
         """The place for new code that isn't an import."""
-        if self.steps.in_function and is_declaration(step.mine):
+        if self.steps.in_function and self._only_declares(step.mine):
             return self._start()
         low, high = self._window(step)
         at, is_sure = self._natural(step)
         if low.at > high.at:
             raise self._conflict(step, low, high)
         return self._moved(step, min(max(at, low.at), high.at), high, is_sure)
+
+    def _gives(self, node: Any) -> set[str]:
+        """What can have a value after some code. That is ``_STAR`` or ``_EXEC`` if it can be any name of the file."""
+        gives = self.effects(node).gives | self._filled(node)
+        return gives.union([_EXEC]) if self.effects(node).gives_any and not self.steps.in_function else gives
+
+    def _filled(self, node: Any) -> set[str]:
+        """The C arrays and the like that some code sets a part of."""
+        return self.effects(node).fills & self._arrays if self._arrays else set()
+
+    def _declares(self, node: Any) -> set[str]:
+        """The C variables and types that some Cython declares, so that they can be used below it."""
+        is_c_variable = self.steps.original.language.is_c_variable
+        return {name for one in (node, *inner_statements([node])) if is_c_variable(one) for name in set_by(one)}
+
+    def _only_declares(self, node: Any) -> bool:
+        """Whether nothing in a statement runs, like in an ``x: int``, or in a ``cdef:`` block without values."""
+        return all(map(is_declaration, node.body if isinstance(node, ast.With) and self._declares(node) else [node]))
+
+    def _is_only_new(self, name: str) -> bool:
+        """Whether only new code gives a name of the file a value. In a function, one from outside can have one."""
+        has_value = name in self._given or name in self.steps.known or name in self.always_there
+        return name.isidentifier() and not has_value and not self.steps.in_function
+
+    def _stars(self, end: int) -> list[int]:
+        """The places below the old code that can set any name, like a ``from x import *``, as far as ``end``."""
+        return sorted(at + 1 for name in (_STAR, _EXEC) for at in self._given.get(name, ()) if at < end)
 
     # MARK: - Where the patch has it
 
@@ -129,7 +188,7 @@ class Places:
         if beside is not None:
             moved = self._moved(step, beside, Bound(len(self.old)), is_sure=False)
             if moved == beside or moved > bottom:  # what undoes it is below it in the patch too
-                return beside, True
+                return self._where_it_counts(step, beside), True
         for other, place in (last, top), (first, bottom):
             if other and other.error:
                 raise other.error
@@ -139,19 +198,103 @@ class Places:
                 between = [steps.above_step(one) for one in below[: below.index(other)] if one.kind != NEW]
                 return max(next((one for one in between if one <= place), place), self._start()), True
         self._check_is_clear(step)
+        return self._where_it_counts(step, self._without_a_line(step, beside)), False
+
+    def _without_a_line(self, step: Step, beside: int | None) -> int:
+        """The place for new code that the patch has no other code of the file around, just functions and the like."""
         if (place := self._below_what_it_changes(step)) is not None:
-            return place, False
+            return place
+        above, below = self.steps.all[: step.index], self.steps.all[step.index + 1 :]
         if beside is None:
-            beside = next((max(steps.above_step(other), self._start()) for other in below if other.kind != NEW), None)
+            places = (self.steps.above_step(other) for other in below if other.kind != NEW)
+            beside = next((max(place, self._start()) for place in places), None)
         if beside is not None:
             for name in self._wanted(step)[0]:
                 if not self._has_value(name, step, beside):
                     self._last_of(step, (name,))
-            return beside, False
+            return beside
+        if step in self._constants:
+            return max(after_imports(self.old), *self._stars(len(self.old)), 0)
         for other in (*reversed(above), *below):
             if not self._is_import(other) and (place := self._below_what_it_changes(other)) is not None:
-                return place, False
-        return self._end(step), False
+                return place
+        return self._end(step)
+
+    @cached_property
+    def _constants(self) -> set[Step]:
+        """The new code that just gives names of the file a value which is the same wherever it is.
+
+        That is made of literals, of other constants, and of names that every file has or that just one import gives.
+        """
+        scope = self.steps.scope
+        if not isinstance(scope, ast.Module) or self.steps.block is not scope.body:
+            return set()
+        parts = [*ast.walk(scope), *(step.mine for step in self.new)]
+        modules = {name for part in parts if isinstance(part, ast.Import) for name in origins(part)}
+        #: What can have more than one value: names that functions set, and attributes.
+        changed = self._tested.union(*(part.names for part in parts if isinstance(part, ast.Global)))
+        set_somewhere = (part for part in parts if isinstance(part, ast.Attribute) and isinstance(part.ctx, ast.Store))
+        changed.update(map(ast.unparse, set_somewhere))
+        changed |= {name.id for name in filled(ast.walk(scope))} & self._arrays
+        there = self._have_one_value() - changed
+        found = {step for step in self.new if all(self._has_fixed_value(node, modules) for node in step.new)}
+        found = {step for step in found if self._its("gives", step).isdisjoint(changed | self._given.keys())}
+        while True:
+            given = there.union(*(self._its("gives", step) for step in found))
+            wrong = {
+                step
+                for step in found
+                for name in self._its("uses", step)
+                if (name not in given if name.isidentifier() else name in changed)
+            }
+            if not wrong:
+                return found
+            found -= wrong
+
+    def _have_one_value(self) -> set[str]:
+        """The names that every file has, or that just one import gives. That isn't one which has to go further down."""
+        late = set().union(*map(_packages, self.old[after_imports(self.old) :]))
+        imports = [step for step in self.new if self._is_import(step) and not step.is_late]
+        new = [self._its("gives", step) for step in imports if late.isdisjoint(_packages(step.mine))]
+        once = {name: self.old[places[0]] for name, places in self._given.items() if len(places) == 1}
+        there = {name for name, node in once.items() if self.effects(node).is_import}
+        return there | (self.always_there.union(*new) - self._given.keys())
+
+    def _has_fixed_value(self, node: Any, modules: set[str]) -> bool:
+        """Whether a statement sets names to something that is made without a call or an object that can change."""
+        if isinstance(node, ast.With) and self._declares(node):  # a `cdef:` block
+            return all(self._has_fixed_value(inner, modules) for inner in node.body)
+        effects = self.effects(node)
+        used = [name.split(".") for name in effects.uses - effects.types]
+        is_fixed = all(all(map(str.isidentifier, path)) and (len(path) == 1 or path[0] in modules) for path in used)
+        return bool(targets(node)) and not effects.calls and is_fixed and all(map(str.isidentifier, effects.sets))
+
+    def _its(self, what: str, step: Step) -> set[str]:
+        """What new code ``gives``, ``uses``, ``needs`` or has ``called``."""
+        return set().union(*(getattr(self.effects(node), what) for node in step.new))
+
+    def _where_it_counts(self, step: Step, place: int) -> int:
+        """The same place, or one below an ``import *`` or ``exec()`` that can set the same name, if that is used.
+
+        But that isn't what it uses if it does that further up. And if the patch has it below the new code, so be it.
+        """
+        later = self.steps.all[step.index + 1 :]
+        below = [self.steps.above_step(other) for other in later if other.kind not in (NEW, NAMED)]
+        for name in sorted(self._its("gives", step) - self._tested - self._lacking.keys()):
+            used = self._unclear.get(name)
+            if used is None and not (self._stars(len(self.old))[-1:] > [place] and self._is_used(name)):
+                continue
+            place = max(place, *self._stars(min([len(self.old) if used is None else used, *below])), 0)
+            if used is not None and place > used:
+                where = in_lines([self.old[used].lineno])
+                message = f"`{name}` is used in {where}, so it isn't clear where this goes. Write the line right above"
+                raise self._error(step, f"{message} or below it in the patch too")
+        return place
+
+    def _is_used(self, name: str) -> bool:
+        """Whether the file uses a name that it doesn't set, and that not every file has."""
+        parts = (part for node in self.old for part in ast.walk(node) if isinstance(part, ast.Name) and part.id == name)
+        return self._is_only_new(name) and any(part not in self.steps.original.new for part in parts)
 
     def _start(self) -> int:
         """The place above all of the code."""
@@ -162,7 +305,7 @@ class Places:
 
     def _has_to_be_first(self, node: Any) -> bool:
         if self.steps.in_function:
-            return isinstance(node, SCOPES) or is_declaration(node)
+            return isinstance(node, SCOPES) or self._only_declares(node)
         return getattr(node, "module", None) == "__future__"
 
     def _end(self, step: Step) -> int:
@@ -257,7 +400,7 @@ class Places:
         for at, node in enumerate(self.old):
             effects = self.effects(node)
             is_needed = said in effects.needs
-            if not effects.gives.isdisjoint(path):
+            if not effects.gives.union(self._filled(node)).isdisjoint(path):
                 if is_used and not is_needed:
                     phases.append([])
                 phases[-1].append(at)
@@ -274,7 +417,8 @@ class Places:
             return every[-1] + 1 if every else 0
         lines = [line for at in every for line in self._lines_of(self.old[at], path)]
         said, header = path[-1], self.steps.name
-        if any(said in self.effects(node).needs for node in step.new) and not self._is_there_after(every, path):
+        is_needed = said not in self._arrays and any(said in self.effects(node).needs for node in step.new)
+        if is_needed and not self._is_there_after(every, path):
             raise self._error(step, self._only_inside(said, lines))
         if len(phases) > 1:
             times = "more than once" if all(phases) else "after it is used"
@@ -318,7 +462,7 @@ class Places:
             return
         said = ", ".join(sorted(names))
         there = [node for node in self.old if names & self.effects(node).gives]
-        if there and not any(names & set_by(node) for node in there):
+        if there and all(any(blocks(node)) and not names & bound_by(node) for node in there):
             lines = [line for node in there for name in names for line in self._lines_of(node, (name,))]
             raise self._error(step, self._only_inside(said, lines))
         plain = {name for name in names if name.isidentifier()}
@@ -348,14 +492,36 @@ class Places:
         if self._is_named(step):  # its name has this value last, unless the patch sets it again
             for name in gives.difference(*(self.effects(other.mine).sets for other in steps.all[step.index + 1 :])):
                 lows += [Bound(at + 1, self.old[at]) for at in self._given.get(name, ()) if self._is_other(step, at)]
-        return max(lows, key=lambda bound: bound.at), min(highs, key=lambda bound: bound.at)
+        low, high = max(lows, key=lambda bound: bound.at), min(highs, key=lambda bound: bound.at)
+        return low, self._above_calls(step, low, high)
 
-    def _high(self, step: Step) -> Bound:
-        """How far down new code can go, because of the old code that has to be below it, or below what needs it."""
-        if step in self._highest:
-            return self._highest[step]
+    def _above_calls(self, step: Step, low: Bound, high: Bound) -> Bound:
+        """The same limit, or one above old code that calls a function which uses the new code.
+
+        Maybe that can do without. So it's no reason to stop, and it isn't one if the patch has the new code below that,
+        or if that needs something from further down itself.
+        """
+        if self.steps.original.is_stub:  # nothing is called in there
+            return high
+        steps, called = self.steps, self._high(step, with_calls=True)
+        above = [other for other in steps.all[: step.index] if other.kind in (CODE, REST)]
+        said = [len(self.old) if other.kind == REST else steps.below(other.first) for other in above]
+        if not max([low.at, *said]) <= called.at < high.at:
+            return high
+        given = self._given.keys() | set().union(*(self._its("gives", other) for other in self.new))
+        wanted = [name for names in self._wanted(step) for name in names if name in given]
+        return called if all(self._has_value(name, step, called.at) for name in wanted) else high
+
+    def _high(self, step: Step, with_calls: bool = False) -> Bound:
+        """How far down new code can go, because of the old code that has to be below it, or below what needs it.
+
+        With ``with_calls``, that is also code of the file that calls a function which uses it.
+        """
+        key = step, with_calls
+        if key in self._highest:
+            return self._highest[key]
         steps, effects = self.steps, [self.effects(node) for node in step.new]
-        self._highest[step] = Bound(len(self.old))  # for new code that needs each other
+        self._highest[key] = Bound(len(self.old))  # for new code that needs each other
         gives = set().union(*(one.gives for one in effects))
         nodes = [self.old[self._lacking[name]] for name in gives & self._lacking.keys()]
         for other in steps.all[step.index + 1 :]:
@@ -367,11 +533,50 @@ class Places:
                 nodes += [old for old in self.old if old is other.first and self._is_other(step, self.old.index(old))]
             elif other.kind == REST:
                 there = {one.first for one in steps.all[: step.index] if one.kind == CODE}
-                nodes += [old for old in self.old if runs(old) and not is_declaration(old) and old not in there][:1]
-        below = [self._high(other) for other in self.new if other is not step and self._is_above(step, other)]
-        bounds = [Bound(len(self.old)), *(Bound(steps.above(node), node) for node in nodes), *below]
-        self._highest[step] = min(bounds, key=lambda bound: bound.at)
-        return self._highest[step]
+                code = [old for old in self.old if runs(old) and not self._only_declares(old)]
+                nodes += [old for old in code if old not in there][:1]
+        nodes += self._undone_by(step)
+        if any(map(steps.original.language.is_for_compiler, step.new)):
+            used = {part for part in steps.original.new if isinstance(part, ast.Name) and part.id in gives}
+            nodes += [old for old in self.old if not used.isdisjoint(ast.walk(old))][:1]
+        is_known_later = with_calls and isinstance(steps.scope, ast.Module)  # functions can use the names of a file
+        parts = {path[0] for one in effects for path in one.results}.union(*(one.fills for one in effects))
+        only_new = gives.union(parts, *map(self._declares, step.new)) - self._given.keys() - steps.known
+        if any(other.kind in (CODE, REST) for other in steps.all):  # the patch says where it goes
+            only_new -= self._zero.keys()
+        if with_calls:  # what sets a part of something new goes up together with it
+            nodes += [self.old[self._lacking[name]] for name in parts & self._lacking.keys()]
+            nodes += [self.old[self._zero[name]] for name in only_new & self._zero.keys()]
+            # In types, a name only needs a value in some versions of Python.
+            nodes += [old for old in self.old if not self.effects(old).types.isdisjoint(only_new)][:1]
+        if users := self._calls.users_of(only_new) if is_known_later else ():
+            nodes += [old for old in self.old if not self.effects(old).called.isdisjoint(users)][:1]
+        below = [other for other in self.new if other is not step and self._is_above(step, other)]
+        bounds = [Bound(len(self.old)), *(Bound(steps.above(node), node) for node in nodes)]
+        bounds += [self._high(other, with_calls) for other in below]
+        self._highest[key] = min(bounds, key=lambda bound: bound.at)
+        return self._highest[key]
+
+    def _undone_by(self, step: Step) -> list[Any]:
+        """The first ``del`` of something that new code needs, if nothing gives that a value again."""
+        needs = self._its("needs", step)
+        for at, node in enumerate(self.old):
+            for path in map(path_of, node.targets if isinstance(node, ast.Delete) else ()):
+                if path[-1] in needs and all(self._given.get(part, [-1])[-1] < at for part in path):
+                    return [node]
+        return []
+
+    @cached_property
+    def _calls(self) -> Calls:
+        """What functions use when they are called. A name that can have a value from elsewhere only counts if the patch
+        has put it in there."""
+        has_star = bool(self._stars(len(self.old))) or _STAR in self.steps.known
+
+        def counts(name: ast.Name) -> bool:
+            is_from_here = name.id in self._given or not (name.id in self.always_there or has_star)
+            return is_from_here or name in self.steps.original.new
+
+        return Calls([*self.old, *(node for step in self.new for node in step.new)], counts, self._arrays)
 
     def _is_other(self, step: Step, at: int) -> bool:
         """Whether an old statement gives a name another value than some new code. The same import doesn't."""
@@ -389,12 +594,24 @@ class Places:
             return False
         if other.is_late and any(self.effects(node).is_seen_elsewhere for node in one.new):
             return True
+        if (used := self._used_by_calls(other)) and used & self._its("gives", one) - self._given.keys():
+            return True
         return any(self.steps.order_matters(mine, its) for mine in one.new for its in other.new)
+
+    def _used_by_calls(self, step: Step) -> set[str]:
+        """What functions of the file use that some new code calls."""
+        if step not in self._used_in_calls:
+            called = self._its("called", step)
+            self._used_in_calls[step] = self._calls.used_by(called) if called else set()
+        return self._used_in_calls[step]
 
     def _depends_on(self, step: Step, other: Step) -> bool:
         """Whether some new code needs a name that only some other new code sets."""
         needs = set().union(*(self.effects(node).needs | self.effects(node).types for node in step.new))
         gives = set().union(*(self.effects(node).gives for node in other.new))
+        if _STAR in gives and (other.index < step.index or _STAR not in self._given):
+            unknown = (needs | self._used_by_calls(step)).difference(*(self._its("gives", one) for one in self.new))
+            return any(map(self._is_only_new, unknown))
         return any(name not in self.steps.known and name not in self._given for name in needs & gives)
 
     def _in_order(self, row: list[Step]) -> Iterator[Step]:
@@ -415,47 +632,48 @@ class Places:
         while before != at:
             before = at
             for name in needs + maybe:
-                there = None if self._has_value(name, step, at) else self._given_next((name,), at, is_sure=False)
-                if there and there.at > high.at and name in needs:
+                if name in self._tried and at <= self._given[name][0] < high.at:
+                    at = self._given[name][0] + 1
+                if self._has_value(name, step, at):
+                    continue
+                if there := self._given_next((name,), at, high.at, is_sure=False):
+                    at = there.at
+                elif name in needs and (there := self._given_next((name,), at, len(self.old), is_sure=False)):
                     raise self._conflict(step, there, high)
-                at = there.at if there and there.at <= high.at else at
             for path, is_part in paths:
                 if not is_part or self._given.get(path[-1], [at])[0] >= at:
-                    there = self._given_next(path, at, is_sure)
-                    at = there.at if there and there.at <= high.at else at
+                    there = self._given_next(path, at, high.at, is_sure)
+                    at = there.at if there else at
         return at
+
+    @cached_property
+    def _tried(self) -> set[str]:
+        """The names that the file uses before it sets them, like in a ``try: unicode``, but that not every file has."""
+        steps = self.steps
+        if not isinstance(steps.scope, ast.Module) or steps.block is not steps.scope.body or _STAR in self._given:
+            return set()
+        return self._given.keys() & steps.known - self.always_there
 
     def _wanted(self, step: Step) -> tuple[list[str], list[str]]:
         """The names that new code needs a value for, and those that it may need one for."""
         needs: set[str] = set()
         maybe: set[str] = set()
-        nodes = list(step.new)
-        for node in nodes:
-            effects = self.effects(node)
-            needs |= {name for name in effects.lacks if name.isidentifier() and not hasattr(builtins, name)}
-            maybe |= effects.needs | effects.types
+        steps = [step]
+        for one in steps:
+            for effects in map(self.effects, one.new):
+                needs |= {name for name in effects.lacks - self.always_there if name.isidentifier()}
+                maybe |= effects.needs | effects.types
+                if not effects.is_definition:  # a lambda can run at once, like in `sorted(x, key=lambda y: z[y])`
+                    maybe.update(name.id for name in used_later(effects.node))
+            maybe |= self._used_by_calls(one)
             for other in self.new:  # what is going to be above it needs something too
-                if other.at is None and other.new[0] not in nodes and self._is_named(other):
-                    nodes += other.new if self._depends_on(step, other) else ()
-        maybe |= self._used_by_calls(nodes)
+                if other.at is None and other not in steps and self._is_named(other):
+                    is_called = not self._used_by_calls(one).isdisjoint(self._its("gives", other))
+                    steps += [other] if is_called or self._depends_on(one, other) else []
         known = {*self._given, *self.steps.known}
         if not needs <= known.union(*(self.effects(node).gives for other in self.new for node in other.new)):
-            maybe.add("*")  # it can be from a `from x import *`
-        return sorted(needs), sorted(name for name in maybe - needs if name == "*" or name.isidentifier())
-
-    def _used_by_calls(self, nodes: list[Any]) -> set[str]:
-        """The names that the functions need which some new code calls."""
-        code = [*self.old, *(node for step in self.new for node in step.new)]
-        functions = {node.name: node for node in code if isinstance(node, DEFINITIONS)}
-        found: set[str] = set()
-        called = set().union(*(self.effects(node).called for node in nodes))
-        while there := called & functions.keys():
-            function: Any = functions.pop(min(there))
-            if isinstance(function, ast.ClassDef):
-                function = next((node for node in function.body if getattr(node, "name", None) == "__init__"), None)
-            found |= used_later(function) if isinstance(function, FUNCTIONS) else set()
-            called |= found
-        return found
+            maybe.add(_STAR if _STAR in self._given else _EXEC)
+        return sorted(needs), sorted(name for name in maybe - needs if name in (_STAR, _EXEC) or name.isidentifier())
 
     def _can_be_undone(self, step: Step) -> list[tuple[Path, bool]]:
         """What a value that comes next would undo: what new code sets, or changes a part of.
@@ -476,7 +694,7 @@ class Places:
         """Whether a name has a value in the place of some new code."""
         if name in self.steps.known or self._given.get(name, [at])[0] < at:
             return True
-        for other in self.new:
+        for other in self.new if name != _STAR else ():
             if other is not step and any(name in self.effects(node).gives for node in other.new):
                 if other.at is None and self._is_named(other):
                     return True
@@ -484,22 +702,28 @@ class Places:
                     return True
         return False
 
-    def _given_next(self, path: Path, at: int, is_sure: bool) -> Bound | None:
-        """The place below what sets something, if that comes before what uses it.
+    def _given_next(self, path: Path, at: int, end: int, is_sure: bool) -> Bound | None:
+        """The place below what sets something, if that comes before what uses it, and before ``end``.
 
         If ``is_sure``, that only counts if it is set for sure, and if nothing is called before that could use it.
         """
         found = None
         said, is_a_part = path[-1], len(path) > 1
-        for place, node in enumerate(self.old[at:], at + 1):
+        for place, node in enumerate(self.old[at:end], at + 1):
             effects = self.effects(node)
-            is_given = not effects.gives.isdisjoint(path)
+            is_given = not self._gives(node).union(self._set_by_calls(node)).isdisjoint(path)
             if not (found and is_given):
-                if said in effects.needs or (is_sure and is_a_part and effects.calls and not is_given):
+                is_used = said in effects.needs and said not in self._filled(node)
+                if is_used or (is_sure and is_a_part and effects.calls and not is_given):
                     break
             if is_given and (found or not is_sure or not effects.always_gives.isdisjoint(path)):
                 found = Bound(place, node)
         return found
+
+    def _set_by_calls(self, node: Any) -> set[str]:
+        """The names of the file that functions set which some old code calls."""
+        called = self.effects(node).called if isinstance(self.steps.scope, ast.Module) else None
+        return self._calls.set_by(called) if called else set()
 
     # MARK: - Imports
 
@@ -533,6 +757,21 @@ class Places:
 
     # MARK: - Checks
 
+    def _check_uses_old(self, step: Step) -> None:
+        """Raise an error for an ``old = f`` above a ``def f`` that takes its place and uses ``old``, so itself."""
+        node: Any = step.mine
+        name = node.value.id if targets(node) and isinstance(node.value, ast.Name) else None
+        for other in self.steps.all[step.index + 1 :] if name else ():
+            if other.kind == NAMED and isinstance(other.mine, FUNCTIONS) and other.mine.name == name:
+                field = "attr" if isinstance(self.steps.scope, ast.ClassDef) else "id"
+                used = {getattr(part, field, None) for part in ast.walk(other.first)}
+                if there := sorted(set_by(node) & used):
+                    raise self._error(
+                        step,
+                        f"`{there[0]}` would be the `{name}` of this patch, and not the one that is there. To keep "
+                        f"that one, give it another name with rename() in a `@modify def {name}():`",
+                    )
+
     def _check_it_runs(self, step: Step) -> None:
         """Raise an error if new code is going below something that always leaves."""
         above = self.steps.block[-1] if self.steps.block else None
@@ -547,12 +786,16 @@ class Places:
         """Raise an error if something new or changed doesn't have what it needs above it, or some old code any more."""
         steps, block, where = self.steps, self.steps.block, self.steps.original.where
         given: set[str] = set()
+        #: Whether a name that is set nowhere any more can't be from somewhere else.
+        can_be_gone = isinstance(steps.scope, ast.Module) and _STAR not in steps.known
+        can_be_gone = can_be_gone and not (steps.original.is_stub or self._stars(len(self.old)))
         for at, node in enumerate(block):
             missing = self.effects(node).lacks - given - steps.known - steps.missing.get(node, set())
-            for name in sorted(missing - vars(builtins).keys()) if "*" not in given else ():
+            for name in sorted(missing - self.always_there) if _STAR not in given else ():
                 had_it = name in steps.had.get(node, ())
                 there = [other for other in block[at + (not had_it) :] if name in self.effects(other).gives]
-                if not there or not name.isidentifier():  # it can be from somewhere else
+                is_gone = had_it and can_be_gone and name in self.effects(node).always_needs
+                if not (there or is_gone) or not name.isidentifier():  # it can be from somewhere else
                     continue
                 if had_it:
                     message = f"{where(node)} needs `{name}`, and nothing above it sets that any more"
@@ -565,6 +808,9 @@ class Places:
         """The error for new code that has to be below one thing and above another one, which isn't possible."""
         where = self.steps.original.where
         said, below = f"`{self.steps.header(step.mine)}`", where(low.node)
+        needed = [name for node in step.new for name in self.effects(node).gives if name in self._lacking]
+        if low.node is high.node and any(self.old[self._lacking[name]] is low.node for name in needed):
+            return self._error(step, f"{below} needs {said}, so that can't be below it. Write it above that line")
         if low.node is high.node:
             return self._error(step, f"{said} needs {below}, so it can't be above that")
         return self._error(step, f"{said} can't be above {where(high.node)}, because it has to be below {below}")

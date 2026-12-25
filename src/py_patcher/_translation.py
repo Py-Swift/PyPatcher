@@ -15,6 +15,7 @@ between them, like a type or the size of an array, goes behind the name:
     except A, b:                     except A as b_cyE_:
     raise A, "b"                     raise _cyR11_ ** (A, "b")
     <Vec>x                           _cyO12_[Vec] ** x
+    &x                               _cyW13_ ** x
 
 ``**`` binds just like a cast, ``&`` or ``new`` in front of something. The same
 words get the same name everywhere, so equal code is equal in the tree. Every
@@ -76,7 +77,7 @@ TYPES = {
 
 _BEFORE_TYPES = ("const", "volatile", "struct", "union", "enum")
 _NUMBER_TYPES = ("unsigned", "signed", "short", "long", "int", "char", "float", "double", "complex")
-_C_TYPES = (*_NUMBER_TYPES, "void", "bint", "object", "size_t", "ssize_t", "Py_ssize_t")
+C_TYPES = (*_NUMBER_TYPES, "void", "bint", "object", "size_t", "ssize_t", "Py_ssize_t")
 #: Words that aren't the name of something.
 _WORDS = {*DECLARE, *MODIFIERS, *_CALLS, *TYPES, *_BEFORE_TYPES, "nogil", "gil", "noexcept", "property", "namespace"}
 
@@ -664,7 +665,8 @@ class Translation:
         """Something in front of an operand: ``&``, ``new`` or ``include``."""
         if end >= len(tokens):
             raise _Unknown
-        name = self.names.name("O", said(tokens[start:end], tokens[start].start, tokens[end].start))
+        kind = "W" if tokens[start].text == "&" else "O"
+        name = self.names.name(kind, said(tokens[start:end], tokens[start].start, tokens[end].start))
         self._edit(tokens[start].start, tokens[end].start, f"{name} ** ")
 
     def _cast(self, tokens: list[Token], start: int, end: int) -> None:
@@ -806,7 +808,7 @@ def _inner_type(tokens: list[Token]) -> tuple[int, int]:
     if tokens[end].text == "]":
         end = opening_index(tokens, end)
         is_view = first(tokens[end + 1 : -1], ":") is not None
-        has_more = is_view or tokens[end - 1].text in (*_C_TYPES, "*", "&", "]")
+        has_more = is_view or tokens[end - 1].text in (*C_TYPES, "*", "&", "]")
     if end and (has_more or tokens[end].text in ("*", "&")):
         return 0, end
     return (1, len(tokens)) if is_qualified else (0, 0)
@@ -838,7 +840,7 @@ def _is_nameless(tokens: list[Token], kind: str | None) -> bool:
     names = [name for name in names if name.text not in (*_BEFORE_TYPES, "nogil", "noexcept")]
     if len(names) != 1:
         return bool(names) and names[-1].text in _NUMBER_TYPES
-    return len(tokens) > 1 or kind == DECLARATIONS or (kind is not None and names[0].text in _C_TYPES)
+    return len(tokens) > 1 or kind == DECLARATIONS or (kind is not None and names[0].text in C_TYPES)
 
 
 def _is_declaration(tokens: list[Token]) -> bool:

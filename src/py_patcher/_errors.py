@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+
 
 class PatchError(Exception):
     """A patch that can't be applied. The message starts with the place in the patch file."""
@@ -21,6 +25,15 @@ class PatchError(Exception):
         if self.file is None:
             self.file, self.line = file, self.line or line
         return self
+
+
+@contextmanager
+def in_words(path: Path, done: str) -> Iterator[None]:
+    """Raise a PatchError if a file can't be ``done``, like "read"."""
+    try:
+        yield
+    except OSError as error:
+        raise PatchError(f"can't be {done}: {error.strerror or error}", str(path)) from None
 
 
 def in_lines(numbers: list[int]) -> str:

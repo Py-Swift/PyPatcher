@@ -4,6 +4,9 @@ import ast
 import os
 import subprocess
 import sys
+import time
+import tomllib
+from importlib.metadata import EntryPoint
 from pathlib import Path
 
 import pytest
@@ -64,10 +67,238 @@ RESULT = {
 
 
 def test_to_another_folder(source, patches, tmp_path):
+    """The whole library goes there, so that a wheel can be made from it."""
+    write(source, {"pyproject.toml": "[project]\n", "the_lib/logo.png": b"\x89PNG\r\n\xff", "the_lib/.hidden": ""})
+    write(source, {"run.sh": "#!/bin/sh\n"}).joinpath("run.sh").chmod(0o755)
+    (source / "empty").mkdir()
     before = files(source)
-    assert patch_folder(patches, source, tmp_path / "out") == [Path(name) for name in RESULT]
-    assert files(tmp_path / "out") == RESULT
+    assert patch_folder(patches, source, tmp_path / "a/new/out") == [Path(name) for name in RESULT]
+    assert files(tmp_path / "a/new/out") == before | RESULT
+    assert (tmp_path / "a/new/out/run.sh").stat().st_mode & 0o777 == 0o755
+    assert (tmp_path / "a/new/out/empty").is_dir()
     assert files(source) == before
+
+
+def test_links_in_a_copy(source, patches, tmp_path):
+    """They lead to the copy too, and nothing outside of it is patched through them."""
+    lib, out = source / "the_lib", tmp_path / "out"
+    elsewhere = write(tmp_path / "elsewhere", {"abc.py": "def f():\n    return 1\n", "sub/b.py": "b"})
+    (elsewhere / "sub" / "back").symlink_to(lib)
+    (elsewhere / "sub" / "loop").symlink_to(elsewhere)
+    (lib / "same.py").symlink_to("untouched.py")
+    (lib / "absolute.py").symlink_to(lib / "abc.py")
+    (lib / "up").symlink_to("..")
+    (source / "old_name").symlink_to("the_lib")
+    (source / "other").symlink_to(elsewhere)
+    (source / "other.py").symlink_to("../elsewhere/abc.py")
+    (source / "gone").symlink_to("/not/there")
+    (source / "all").symlink_to(tmp_path)
+    write(patches, {"other/abc.py": (patches / "the_lib/abc.py").read_bytes()})
+    write(patches, {"other.py": (patches / "the_lib/abc.py").read_bytes()})
+    (patches / "the_lib").rename(patches / "old_name")
+    before = files(tmp_path)
+    for _ in range(2):
+        patch_folder(patches, source, out)
+        links = {path.relative_to(out).as_posix(): os.readlink(path) for path in out.rglob("*") if path.is_symlink()}
+        assert links == {
+            "the_lib/same.py": "untouched.py",
+            "the_lib/absolute.py": "abc.py",
+            "the_lib/up": "..",
+            "old_name": "the_lib",
+            "other/sub/back": "../../the_lib",
+            "gone": "/not/there",
+        }
+        assert (out / "the_lib/absolute.py").read_bytes() == RESULT["the_lib/abc.py"]
+        assert (out / "other/abc.py").read_bytes() == (out / "other.py").read_bytes() == RESULT["the_lib/abc.py"]
+        assert (out / "other/sub/b.py").read_bytes() == b"b"
+        assert sorted(path.name for path in out.iterdir()) == ["gone", "old_name", "other", "other.py", "the_lib"]
+        assert files(tmp_path).items() >= before.items()
+
+
+def test_a_copy_in_the_source(source, patches):
+    before = files(source)
+    for _ in range(2):
+        patch_folder(patches, source, source / "build")
+        assert files(source / "build") == before | RESULT
+    assert files(source).items() >= before.items()
+
+
+def test_a_copy_where_files_are_already(source, patches, tmp_path, capsys):
+    out = write(tmp_path / "out", {"the_lib/abc.py": "old", "the_lib/untouched.py": "old", "the_lib/__pycache__/a": ""})
+    # what a build makes is no reason for a note
+    write(out, {".hidden/a.py": "", "build/lib/the_lib/a.py": "", "src/the_lib.egg-info/top_level.txt": ""})
+    write(out, {"the_lib/fast.c": "", "the_lib/fast.cpython-313-darwin.so": ""})
+    command = [str(patches), str(source), "-o", str(out)]
+    assert main(command) == 0
+    assert files(out).items() >= (files(source) | RESULT).items()
+    assert "note" not in capsys.readouterr().out
+    write(patches, {"the_lib/new.py": "add_file()\n"})
+    assert main(command) == 0
+    assert "note" not in capsys.readouterr().out
+    (patches / "the_lib/new.py").unlink()
+    write(out, {"the_lib/older.py": ""})
+    assert main(command) == 0
+    assert capsys.readouterr().out.splitlines()[-2:] == [
+        f"copied all other files of {source} to {out}",
+        f"note: {out} has files that aren't from {source}: the_lib/new.py, the_lib/older.py. They can get into the "
+        f"wheel. Delete {out} and run this again if you don't want them",
+    ]
+    # links too, and what is left of a run that was stopped
+    write(out, {"the_lib/.pypatcher-1a2b": ""})
+    (out / "a").symlink_to("the_lib")
+    assert main(command) == 0
+    said = "a, the_lib/.pypatcher-1a2b, the_lib/new.py and 1 more"
+    assert f"aren't from {source}: {said}. They can" in capsys.readouterr().out
+
+
+def test_the_time_of_a_copy(source, patches, tmp_path):
+    """Cython and setuptools only work again on files that are newer than their last result."""
+    lib, out = source / "the_lib", tmp_path / "out" / "the_lib"
+    write(lib, {"fast.c": "from the original"})
+    for path in lib.iterdir():
+        os.utime(path, (1, 1))
+    os.utime(lib / "untouched.py", (2, 2))
+
+    def times() -> dict[str, float]:
+        return {path.name: path.stat().st_mtime for path in out.iterdir()}
+
+    def build() -> float:
+        write(out, {"fast.c": "from the patched file"})
+        time.sleep(0.02)
+        return time.time()
+
+    began = time.time()
+    patch_folder(patches, source, out.parent)
+    old = {"__init__.py": 1, "fast.c": 1, "untouched.py": 2}
+    assert {name: changed for name, changed in times().items() if changed < began} == old
+    assert {f"the_lib/{name}" for name, changed in times().items() if changed >= began} == {*RESULT}
+    time.sleep(0.02)
+    again = time.time()
+    patch_folder(patches, source, out.parent)  # nothing has changed, so there is nothing to build again
+    assert {name: changed for name, changed in times().items() if changed < again} == old
+    built = build()
+    patch_folder(patches, source, out.parent)
+    assert (out / "fast.c").read_text() == "from the original"
+    assert built <= times()["__init__.py"] == times()["fast.c"] < times()["untouched.py"]
+    assert times()["untouched.py"] < min(times()[Path(name).name] for name in RESULT)
+    built = build()
+    for name in "abc.py", "fast.pyx", "fast.pxd":
+        (patches / "the_lib" / name).unlink()
+    patch_folder(patches, source, out.parent)
+    assert files(out) == files(lib) | {"abc.pyi": RESULT["the_lib/abc.pyi"]}
+    assert built <= times()["fast.c"] == times()["fast.pyx"] == times()["fast.pxd"] < times()["untouched.py"]
+
+
+def test_the_time_of_what_a_build_reads(source, patches, tmp_path):
+    """The patched `setup.py`, or a link that leads to another file now, can change what is made from the others."""
+    out = tmp_path / "out"
+    write(source, {"setup.py": "setup(a=1)\n", "one.py": "1", "two.py": "2"})
+    (source / "link.py").symlink_to("one.py")
+
+    def is_new() -> bool:
+        time.sleep(0.02)
+        began = time.time()
+        patch_folder(patches, source, out)
+        changed = {(out / "the_lib" / name).stat().st_mtime >= began for name in ("__init__.py", "untouched.py")}
+        assert len(changed) == 1
+        return changed.pop()
+
+    write(patches, {"setup.py": "replace('1', '2')\n"})
+    assert [is_new(), is_new()] == [False, False]
+    write(patches, {"setup.py": "replace('1', '3')\n"})
+    assert [is_new(), is_new()] == [True, False]
+    (source / "link.py").unlink()
+    (source / "link.py").symlink_to("two.py")
+    assert [is_new(), is_new()] == [True, False]
+    (patches / "setup.py").unlink()
+    assert [is_new(), is_new()] == [True, False]
+
+
+def test_the_time_of_old_results(source, patches, tmp_path):
+    """The library can have some that are older than its code. A build makes these again, in the copy too."""
+    lib, out = source / "the_lib", tmp_path / "out" / "the_lib"
+    write(lib, {"other.pyx": "x = 1\n", "other.c": "from something older"})
+    os.utime(lib / "other.c", (1, 1))
+    for name in "nothing.txt", "other.c", "other.pyx":
+        if (out / name).exists():
+            write(out, {"other.c": "from a build"})
+            (out / name).unlink()
+        patch_folder(patches, source, out.parent)
+        assert (out / "other.c").read_text() == "from something older"
+        assert (out / "other.c").stat().st_mtime_ns < (out / "other.pyx").stat().st_mtime_ns
+
+
+def test_a_repository_in_a_copy(source, patches, tmp_path):
+    """The version of the wheel can be from there, so it has to be all from the source, or nothing is written."""
+    out = tmp_path / "out"
+    head = {".git/HEAD": "ref: refs/heads/main\n", ".git/config": "[core]\n"}
+    write(source, {**head, ".git/refs/heads/main": "1\n", ".git/refs/tags/v1/a": "1\n"})
+    write(source, {"sub/.git": "gitdir: ../.git/modules/sub\n", "linked/.git": f"gitdir: {tmp_path}/repo\n"})
+    patch_folder(patches, source, out)
+    assert files(out) == files(source) | RESULT
+    write(source, {".git/index": "new"})
+    write(out, {".git/index": "changed", ".git/config": "[user]\n"})  # nothing about the version
+    patch_folder(patches, source, out)
+    assert files(out) == files(source) | RESULT | {".git/index": b"changed", ".git/config": b"[user]\n"}
+    message = f"{out}/.git: this isn't like {source}/.git. If {out} is an old copy, delete it. If not, use another"
+    for change in {"HEAD": "1\n"}, {"refs/heads/main": "2\n"}, {"packed-refs": "2 refs/tags/v2\n"}, {"shallow": "1\n"}:
+        write(source / ".git", change)
+        before = files(tmp_path)
+        with pytest.raises(PatchError) as error:
+            patch_folder(patches, source, out)
+        assert str(error.value).startswith(message)
+        assert files(tmp_path) == before
+        write(out / ".git", change)
+        patch_folder(patches, source, out)
+
+
+def test_a_submodule(source, patches, tmp_path):
+    """Its ``.git`` is a file with the way to the repository, which would be a wrong one in another place."""
+    write(source, {".git": "gitdir: ../.git/modules/source\n"})
+    patch_folder(patches, source, tmp_path / "out")
+    assert files(tmp_path / "out") == {name: code for name, code in (files(source) | RESULT).items() if name != ".git"}
+
+
+def test_a_link_up_in_a_linked_folder(source, patches, tmp_path):
+    """Or else the copy would have everything that is around it."""
+    write(tmp_path / "elsewhere", {"b/c.txt": "c", "other.txt": "other"})
+    (tmp_path / "elsewhere/b/up").symlink_to("..")
+    (source / "b").symlink_to(tmp_path / "elsewhere/b")
+    patch_folder(patches, source, tmp_path / "out")
+    assert sorted(path.name for path in (tmp_path / "out/b").iterdir()) == ["c.txt"]
+
+
+@pytest.mark.parametrize("link", ["work/lib", "work/patches", "patches/out"])
+def test_a_link_to_where_a_copy_cannot_go(source, patches, tmp_path, link):
+    """The copy would overwrite the files there."""
+    folders = {"patches": patches, "lib": source, "out": tmp_path / "work"}
+    folders["out"].mkdir()
+    name = Path(link).name
+    (tmp_path / link).symlink_to(folders[name])
+    folders[name] = tmp_path / link
+    before = files(tmp_path)
+    with pytest.raises(PatchError, match=r"this is in the folder of|is in this folder, so a copy could overwrite"):
+        patch_folder(*folders.values())
+    assert files(tmp_path) == before
+
+
+@pytest.mark.parametrize(
+    ("out", "message"),
+    [
+        (".", "{0}/source is in this folder, so a copy could overwrite other files here. Use a new folder"),
+        ("work", "{0}/work/patches is in this folder, so a copy could overwrite other files here. Use a new folder"),
+        ("work/patches", "this is in the folder of the patch files, so the result would be patch files too. Use an"),
+        ("work/patches/new", "this is in the folder of the patch files, so the result would be patch files too. Use"),
+    ],
+)
+def test_where_a_copy_cannot_go(source, patches, tmp_path, out, message):
+    (tmp_path / "work").mkdir()
+    patches = patches.rename(tmp_path / "work" / "patches")
+    before = files(tmp_path)
+    with pytest.raises(PatchError) as error:
+        patch_folder(patches, source, tmp_path / out)
+    assert str(error.value).startswith(f"{tmp_path / out}: {message.format(tmp_path)}")
+    assert files(tmp_path) == before
 
 
 def test_in_place(source, patches):
@@ -143,7 +374,7 @@ def test_linked_folders(source, patches, tmp_path):
     (tmp_path / "shared" / "again").symlink_to(patches)  # it's in itself
     (tmp_path / "shared" / ".#abc.py").symlink_to("somebody@a-computer")  # how an editor says that it has it open
     patch_folder(patches, source, tmp_path / "out")
-    assert files(tmp_path / "out") == RESULT
+    assert files(tmp_path / "out") == files(source) | RESULT
 
 
 @pytest.mark.parametrize("name", ["the_lib/abc.py", "more"])
@@ -182,8 +413,8 @@ def test_the_result_is_utf_8(tmp_path):
     patches = write(tmp_path / "patches", {"latin.py": "y = '€'\n", "bom.py": "y = 'ü'\n"})
     patch_folder(patches, source, tmp_path / "out")
     assert files(tmp_path / "out") == {
-        "latin.py": "#!/usr/bin/env python\nx = 'é'\ny = '€'\n".encode(),
-        "bom.py": "x = 1\ny = 'ü'\n".encode(),
+        "latin.py": "#!/usr/bin/env python\ny = '€'\nx = 'é'\n".encode(),
+        "bom.py": "y = 'ü'\nx = 1\n".encode(),
     }
 
 
@@ -200,6 +431,92 @@ def test_what_cannot_be_written(source, patches, tmp_path, target):
     (where / "a.txt").unlink()
     assert files(source) == before
     assert target == "source" or not files(tmp_path / target)
+
+
+def test_a_link_where_a_folder_has_to_be(source, patches, tmp_path):
+    """Files would be written to where it leads."""
+    before = files(source)
+    (tmp_path / "out").mkdir()
+    (tmp_path / "out/the_lib").symlink_to(source / "the_lib")
+    with pytest.raises(PatchError, match="/out/the_lib: can't be written, because it's a link to another folder"):
+        patch_folder(patches, source, tmp_path / "out")
+    assert files(source) == before
+
+
+def test_a_new_file_where_a_link_is(source, patches, tmp_path):
+    """It would be written to where that leads."""
+    write(patches, {"more/new.py": "add_file()\n", "new.py": "add_file()\n"})
+    elsewhere = write(tmp_path / "elsewhere", {"new.py": "mine"})
+    out = write(tmp_path / "out", {"a.py": ""})
+    (out / "more").symlink_to(elsewhere)
+    (out / "new.py").symlink_to(elsewhere / "new.py")
+    before = files(tmp_path)
+    with pytest.raises(PatchError, match="/out/more: can't be written, because it's a link to another folder"):
+        patch_folder(patches, source, out)
+    assert files(tmp_path) == before
+    (out / "more").unlink()
+    patch_folder(patches, source, out)
+    assert files(elsewhere) == {"new.py": b"mine"}
+    assert files(out)["new.py"] == files(out)["more/new.py"] == b""
+
+
+@pytest.mark.parametrize("is_link", [True, False])
+def test_a_new_file_in_a_file(source, patches, tmp_path, is_link):
+    write(patches, {"more/new.py": "add_file()\n"})
+    write(source, {} if is_link else {"more": ""})
+    if is_link:
+        (source / "more").symlink_to(tmp_path / "gone")
+    with pytest.raises(PatchError, match="/out/more: can't be a folder, because there is a file or a link"):
+        patch_folder(patches, source, tmp_path / "out")
+    assert not (tmp_path / "out").exists()
+
+
+def test_a_file_in_links_in_links(source, patches, tmp_path):
+    """The one of the copy is patched, wherever the way to it goes."""
+    write(tmp_path / "elsewhere", {"a.py": "x = 1\n"})
+    (source / "the_lib/more").symlink_to(tmp_path / "elsewhere")
+    (source / "old_name").symlink_to("the_lib")
+    write(patches, {"old_name/more/a.py": "x = 2\n"})
+    patch_folder(patches, source, tmp_path / "out")
+    assert (tmp_path / "out/the_lib/more/a.py").read_text() == "x = 2\n"
+    assert files(tmp_path / "elsewhere") == {"a.py": b"x = 1\n"}
+
+
+@pytest.mark.parametrize("target", ["source", "out"])
+def test_two_patches_for_a_file(source, patches, tmp_path, target):
+    (source / "new_name").symlink_to("the_lib")
+    write(patches, {"new_name/abc.py": "x = 1\n"})
+    before = files(source)
+    with pytest.raises(PatchError) as error:
+        patch_folder(patches, source, tmp_path / target)
+    assert str(error.value) == f"{patches}/the_lib/abc.py: this is for the same file as {patches}/new_name/abc.py"
+    assert files(source) == before
+
+
+def test_the_folders_in_the_wrong_order(source, patches):
+    """If the library has just these files, the patches would be gone."""
+    before = files(patches)
+    with pytest.raises(PatchError) as error:
+        patch_folder(source, patches, patches)
+    message = f"{patches}/the_lib/abc.py: this is a patch file itself. The folder with the patches comes first"
+    assert message in str(error.value).splitlines()
+    assert files(patches) == before
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="permissions are different there")
+@pytest.mark.parametrize("mode", [0o000, 0o444])
+@pytest.mark.parametrize("name", ["patches", "patches/the_lib", "source", "source/the_lib", "out", "out/the_lib"])
+def test_a_folder_that_cannot_be_entered(source, patches, tmp_path, capsys, name, mode):
+    """That can't look like nothing is in there."""
+    out = write(tmp_path / "out", {"the_lib/untouched.py": "x = 1"})
+    before = files(tmp_path)
+    (tmp_path / name).chmod(mode)
+    try:
+        assert main([str(patches), str(source), "-o", str(out)]) == 1
+    finally:
+        (tmp_path / name).chmod(0o755)
+    assert ": Permission denied" in capsys.readouterr().err
+    assert files(tmp_path) == before
 
 
 @pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="permissions are different there")
@@ -219,6 +536,22 @@ def test_no_permission(source, patches, capsys):
     assert main([str(patches), str(source), "--in-place"]) == 1
     (patches / "the_lib").chmod(0o755)
     assert "the_lib: can't be read: Permission denied" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="permissions are different there")
+@pytest.mark.parametrize(("name", "mode"), [("untouched.py", 0o000), ("more", 0o000), ("more/b.txt", 0o444)])
+def test_no_permission_to_copy(source, patches, tmp_path, name, mode):
+    """A copy without some of the files would be wrong."""
+    write(source / "the_lib", {"more/b.txt": "b"})
+    changed = source / "the_lib" / name
+    if name == "more/b.txt":  # the names in the folder can be read, but no more
+        changed = changed.parent
+    changed.chmod(mode)
+    with pytest.raises(PatchError) as error:
+        patch_folder(patches, source, tmp_path / "out")
+    changed.chmod(0o755)
+    assert str(error.value) == f"{source}/the_lib/{name}: can't be read: Permission denied"
+    assert not files(tmp_path / "out") if (tmp_path / "out").exists() else True
 
 
 @pytest.mark.parametrize(
@@ -256,21 +589,102 @@ def test_what_looks_like_an_encoding(tmp_path, original, result):
 def test_the_encoding_of_cython(tmp_path, original, encoding, result):
     source = write(tmp_path / "source", {"a.pyx": f"{original}x = 'é'\n".encode(encoding)})
     patch_folder(write(tmp_path / "patches", {"a.pyx": "y = 'ü'\n"}), source, source)
-    assert (source / "a.pyx").read_text("utf-8") == f"{original if result is None else result}x = 'é'\ny = 'ü'\n"
+    assert (source / "a.pyx").read_text("utf-8") == f"{original if result is None else result}y = 'ü'\nx = 'é'\n"
 
 
 def test_command_line(source, patches, tmp_path, capsys):
     assert main([str(patches), str(source), "-o", str(tmp_path / "out")]) == 0
-    assert files(tmp_path / "out") == RESULT
-    assert capsys.readouterr().out.splitlines() == [f"patched {name}" for name in RESULT]
+    assert files(tmp_path / "out") == files(source) | RESULT
+    done = [f"patched {name}" for name in RESULT]
+    assert capsys.readouterr().out.splitlines() == [*done, f"copied all other files of {source} to {tmp_path}/out"]
     assert main([str(patches), str(source), "--in-place"]) == 0
     assert files(source).items() >= RESULT.items()
+    assert capsys.readouterr().out.splitlines() == done
     assert main([str(tmp_path / "nowhere"), str(source), "--in-place"]) == 1
     assert capsys.readouterr().err == f"{tmp_path}/nowhere: not a folder\n"
-    assert main([str(tmp_path / "out" / "the_lib"), str(source), "--in-place"]) == 1
+    write(patches, {"abc.py": ""})
+    assert main([str(patches), str(source), "-o", str(tmp_path / "new")]) == 1
     assert "there is no" in capsys.readouterr().err
+    assert not (tmp_path / "new").exists()
     with pytest.raises(SystemExit):
         main([str(patches), str(source)])
+
+
+def test_c_code_from_before(source, patches, tmp_path, capsys):
+    """The wheel would be without the patch if the build uses it."""
+    code = "/* Generated by Cython 3.1.2 */\n"
+    write(source, {"the_lib/abc.c": "/* by hand */", "the_lib/untouched.c": code, "the_lib/fast.cpp": code})
+    for target in ["-o", str(tmp_path / "out")], ["--in-place"]:
+        assert main([str(patches), str(source), *target]) == 0
+        assert capsys.readouterr().out.splitlines()[-1] == f"{OLD_C_CODE}the_lib/fast.cpp"
+
+
+OLD_C_CODE = (
+    "note: this C code is older than the code that it was made from. If the build doesn't make it again, delete it: "
+)
+
+
+@pytest.mark.parametrize(
+    ("patched", "code", "is_read"),
+    [
+        ("the_lib/a.pxi", "include 'a.pxi'", True),
+        ("the_lib/a.pxi", 'if 1:\n    include "../the_lib/a.pxi"', True),
+        ("the_lib/a.pxi", "include 'the_lib/a.pxi'", True),
+        ("the_lib/a.pxi", "include 'sub/a.pxi'\ninclude 'aa.pxi'\n# include 'a.pxi'", False),
+        ("the_lib/sub/a.pxi", "include 'a.pxi'", True),
+        ("a.pxi", "include 'x.pyx'\ninclude '../a.pxi'", True),
+        ("the_lib/a.pxd", "cimport b, the_lib.a as c", True),
+        ("the_lib/a.pxd", "from the_lib.a cimport b", True),
+        ("the_lib/a.pxd", "from the_lib cimport (b,\n    a)", True),
+        ("the_lib/a.pxd", "from .a cimport b", True),
+        ("the_lib/a.pxd", "from . cimport b, a", True),
+        ("the_lib/a.pxd", "from ..the_lib cimport a", True),
+        ("the_lib/a.pxd", "from .. cimport a\nfrom .sub.a cimport b\nfrom b.a cimport c  # the_lib.a", False),
+        ("the_lib/a.pxd", "import the_lib.a\ninclude 'a.pxi'\ncimport the_lib.ab", False),
+        ("the_lib/__init__.pxd", "from the_lib cimport b", True),
+        ("the_lib/__init__.pxd", "from . cimport b", True),
+        ("the_lib/x.pxd", "", True),
+    ],
+)
+def test_c_code_from_more_than_one_file(source, tmp_path, capsys, patched, code, is_read):
+    """A build reads a ``.pxi`` or ``.pxd`` for others too, if it doesn't use their C code."""
+    write(source, {patched: "cdef int x\n", "the_lib/x.pyx": f"{code}\n", "the_lib/y.pyx": "cimport x\n"})
+    write(source, {f"the_lib/{name}.c": "/* Generated by Cython 3.1.2 */\n" for name in "xy"})
+    patches = write(tmp_path / "patches", {patched: "cdef long x\n"})
+    assert main([str(patches), str(source), "-o", str(tmp_path / "out")]) == 0
+    old = "the_lib/x.c, the_lib/y.c" if patched == "the_lib/x.pxd" else "the_lib/x.c"
+    assert (f"{OLD_C_CODE}{old}\n" in capsys.readouterr().out) == is_read
+
+
+def test_c_code_from_a_file_with_the_same_name(source, tmp_path, capsys):
+    write(source, {"the_lib/a.pxi": "x = 1\n", "the_lib/sub/a.pxi": "x = 1\n", "the_lib/x.pyx": "include 'a.pxi'\n"})
+    write(source, {"the_lib/x.c": "/* Generated by Cython 3.1.2 */\n"})
+    patches = write(tmp_path / "patches", {"the_lib/sub/a.pxi": "x = 2\n"})
+    assert main([str(patches), str(source), "-o", str(tmp_path / "out")]) == 0
+    assert "note" not in capsys.readouterr().out
+
+
+def test_c_code_from_files_in_files(source, tmp_path, capsys):
+    write(source, {"a.pxi": "x = 1\n", "b.pxi": "include 'a.pxi'\n", "c.pxd": "include 'b.pxi'\n"})
+    write(source, {"d.pyx": "cimport c\n"})
+    write(source, {f"{name}.c": "/* Generated by Cython 3.1.2 */\n" for name in "cde"})
+    patches = write(tmp_path / "patches", {"a.pxi": "x = 2\n"})
+    assert main([str(patches), str(source), "-o", str(tmp_path / "out")]) == 0
+    assert capsys.readouterr().out.splitlines()[-1] == f"{OLD_C_CODE}c.c, d.c"
+
+
+def test_c_code_from_a_patch_that_is_gone(source, patches, tmp_path, capsys):
+    """The build before that has made it from the patched file."""
+    out = tmp_path / "out"
+    command = [str(patches), str(source), "-o", str(out)]
+    assert main(command) == 0
+    time.sleep(0.02)
+    write(out, {"the_lib/fast.c": "/* Generated by Cython 3.1.2 */\n"})
+    capsys.readouterr()
+    for name in "fast.pyx", "fast.pxd":
+        (patches / "the_lib" / name).unlink()
+    assert main(command) == 0
+    assert capsys.readouterr().out.splitlines()[-1] == f"{OLD_C_CODE}the_lib/fast.c"
 
 
 def test_no_patch_files(source, tmp_path, capsys):
@@ -280,6 +694,11 @@ def test_no_patch_files(source, tmp_path, capsys):
     write(tmp_path / "empty", {"the_lib/abc.py": "# replace('1', '2')\nfrom py_patcher import *\n"})
     assert main([str(tmp_path / "empty"), str(source), "--in-place"]) == 0
     assert capsys.readouterr().out == f"there is nothing in the patch files in {tmp_path}/empty\n"
+    assert main([str(tmp_path / "empty"), str(source), "-o", str(tmp_path / "out")]) == 0
+    assert capsys.readouterr().out.endswith(f"/empty\ncopied all other files of {source} to {tmp_path}/out\n")
+    assert files(tmp_path / "out") == files(source)
+    assert main([str(tmp_path / "empty"), str(source), "-o", str(source)]) == 0
+    assert "copied" not in capsys.readouterr().out
 
 
 def test_the_first_line(source, tmp_path):
@@ -301,8 +720,14 @@ def test_docstrings_stay(source, tmp_path):
     assert (source / "a.py").read_text() == (source / "b.pyx").read_text() == code.replace("1", "2")
 
 
+def test_the_command():
+    """What `pypatcher` runs when the package is installed."""
+    project = tomllib.loads((Path(__file__).parent.parent / "pyproject.toml").read_text("utf-8"))["project"]
+    assert EntryPoint("pypatcher", project["scripts"]["pypatcher"], "console_scripts").load() is main
+
+
 def run(option: str, *arguments: object) -> None:
-    """Run it as a command."""
+    """Run it as a module."""
     command = [sys.executable, option, "-m", "py_patcher", *map(str, arguments)]
     root = Path(__file__).parent.parent
     subprocess.run(command, check=True, env={**os.environ, "PYTHONPATH": str(root / "src")})
@@ -310,4 +735,4 @@ def run(option: str, *arguments: object) -> None:
 
 def test_as_a_module(source, patches, tmp_path):
     run("-B", patches, source, "-o", tmp_path / "out")
-    assert files(tmp_path / "out") == RESULT
+    assert files(tmp_path / "out") == files(source) | RESULT

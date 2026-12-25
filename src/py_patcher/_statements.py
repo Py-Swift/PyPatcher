@@ -8,7 +8,19 @@ from collections.abc import Iterator
 from typing import Any
 
 from ._match import fits
-from ._tree import BLOCKS, CIMPORT, DEFINITIONS, blocks, hole, import_source, is_text, next_branch, only_header
+from ._tree import (
+    BLOCKS,
+    CIMPORT,
+    DEFINITIONS,
+    blocks,
+    has_value,
+    hole,
+    import_source,
+    is_text,
+    next_branch,
+    only_header,
+    shares_names,
+)
 
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 SCOPES = (ast.Global, ast.Nonlocal)
@@ -20,6 +32,8 @@ OWN_NAMES = (ast.Module, *DEFINITIONS, ast.Lambda)
 PATHS = (ast.Name, ast.Attribute, ast.Subscript)
 #: The name that stands in for the word in front of an ``"a.pxi"``.
 INCLUDE = re.compile(r"_cyO\d+_")
+#: The same for the ``&`` of a ``&x``.
+ADDRESS = re.compile(r"_cyW\d+_")
 
 #: The code of a name, attribute or item, with what it is a part of in front of it: ``("a", "a.b", "a.b[0]")``.
 Path = tuple[str, ...]
@@ -78,6 +92,11 @@ def runs(node: ast.AST) -> bool:
 def is_declaration(node: Any) -> bool:
     """Whether a statement only says what type something has, like ``x: int``."""
     return isinstance(node, ast.AnnAssign) and node.value is None
+
+
+def gives_something(node: Any) -> bool:
+    """Whether a statement isn't just a declaration of something that has no value yet."""
+    return not is_declaration(node) or has_value(node)
 
 
 def inner_statements(block: list[Any]) -> Iterator[ast.stmt]:
@@ -215,7 +234,7 @@ def bound_by(node: Any) -> set[str]:
     """What a statement defines, imports or sets. That is a ``*`` for all of a module, or of an ``include``."""
     match node:
         case ast.FunctionDef() | ast.AsyncFunctionDef() | ast.ClassDef():
-            return {node.name}
+            return {*names_set(node)} if shares_names(node) else {node.name}
         case ast.Import() | ast.ImportFrom():
             return _imported(node.names)
         case ast.Expr(value=ast.BinOp(left=ast.Name(id=name), right=ast.Constant(value=str()))) if INCLUDE.match(name):
@@ -223,11 +242,16 @@ def bound_by(node: Any) -> set[str]:
     return set_by(node)
 
 
-def names_set(scope: Any) -> Iterator[str]:
-    """The names that a file, class, function or statement gives a value, each as often as it does."""
+def names_set(scope: Any, with_declared: bool = True) -> Iterator[str]:
+    """The names that a file, class, function or statement gives a value, each as often as it does.
+
+    ``with_declared`` is whether that is also what it only says the type of, so that it's a name of its own.
+    """
     parts = [scope]
     while parts:
         node = parts.pop()
+        if not (with_declared or gives_something(node)):
+            continue
         if isinstance(node, ast.comprehension):  # its names are its own
             parts += [node.iter, *node.ifs]
         elif node is scope or not isinstance(node, OWN_NAMES):
@@ -242,6 +266,13 @@ def names_set(scope: Any) -> Iterator[str]:
             yield from _imported(node.names)
         elif not isinstance(node, ast.alias):  # a function, a class, an `except` or a `case`
             yield from (name for field in ("name", "rest") if isinstance(name := getattr(node, field, None), str))
+
+
+def own_names(function: Any) -> set[str]:
+    """The names that only a function has: its parameters, and what it sets without a ``global`` or ``nonlocal``."""
+    body = function.body if isinstance(function.body, list) else [function.body]
+    shared = {name for node in (*body, *inner_statements(body)) if isinstance(node, SCOPES) for name in node.names}
+    return {*names_set(function.args), *names_set(ast.Module(body, []))} - shared
 
 
 def imports_like(node: Any, block: list[Any]) -> list[Any]:

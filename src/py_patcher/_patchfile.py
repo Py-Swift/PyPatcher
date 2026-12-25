@@ -11,7 +11,7 @@ from typing import Any
 from . import _markers
 from ._errors import PatchError
 from ._python import Python
-from ._statements import FUNCTIONS, expressions, has_hole, key_of, names_set, runs
+from ._statements import FUNCTIONS, expressions, has_hole, inner_statements, key_of, names_set, runs
 from ._tree import DEFINITIONS, after_docstring, blocks, hole, is_text, split_lines
 
 PACKAGE = "py_patcher"
@@ -264,6 +264,8 @@ class PatchFile:
                 if self.marker(part) == "add" and _dotted(part).split(".")[0] not in names | own:
                     node.decorator_list = [other for other in node.decorator_list if other is not part]
             mine = {*names_set(node)}
+            if isinstance(node, FUNCTIONS) and not self.is_new_file:
+                self._check_is_complete(node)
             for part in node.body:
                 if isinstance(node, FUNCTIONS):
                     self._check_new(part, names | mine, set())
@@ -272,6 +274,22 @@ class PatchFile:
             parts = {*ast.iter_child_nodes(node)} - {*node.body}
         for part in parts:
             self._check_new(part, names, own)
+
+
+    def _check_is_complete(self, function: Any) -> None:
+        """Raise an error for a ``...`` or ``x = ...`` in the code of a new function, which stand for old code."""
+        inside = inner_statements(function.body)
+        every = [function.body, *(block for node in inside for block in blocks(node))]
+        code = [node for block in every if len(block) > 1 for node in block[after_docstring(block) :]]
+        dots = [node for block in every if len(block) - after_docstring(block) > 1 for node in block if hole(node)]
+        dots += [node for node in code if isinstance(node, ast.Assign) and hole(node.value)]
+        if dots:
+            raise PatchError(
+                f"`...` stands for what is there, but this is all of the code of `{function.name}`. Use @modify to "
+                "change a part of it. If it is meant to be in the file, write `Ellipsis`",
+                self.name,
+                dots[0].lineno,
+            )
 
 
 def _lines_of(node: ast.stmt) -> set[int]:

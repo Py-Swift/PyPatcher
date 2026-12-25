@@ -41,6 +41,10 @@ ORIGINAL = """
 """
 
 
+def in_function(code: str) -> str:
+    return "def f(x):\n    " + code.replace("\n", "\n    ")
+
+
 def written(code: str) -> str:
     cython = Cython()
     return cython.unparse(cython.parse(text(code), strict=True)) + "\n"
@@ -157,13 +161,13 @@ class TestMerging:
             cdef class Reader:
                 cdef object lock
                 @modify
-                cpdef read(self):
+                cpdef read(self, int count=*):
                     cdef int left = 1
                     remove("cdef int i")
                     replace("<int>i", "<long>i")
             """,
             ("cdef int helper(int a) nogil:\n", "cdef int helper(int b) nogil:\n        a = b\n"),
-            ("cdef inline int read(self, int count=*)", "cpdef inline int read(self)"),
+            ("cdef inline int read(self, int count=*)", "cpdef inline int read(self, int count=*)"),
             ("cdef public int size", "cdef public int size\n        cdef object lock"),
             ("cdef int i\n", "cdef int left = 1\n"),
             ("<int>i", "<long>i"),
@@ -566,7 +570,7 @@ class TestHeaders:
             ("cdef int f(int a) nogil", "cdef int f() with gil", "cdef int f(int a) with gil"),
             ("cdef inline int f(int a)", "cpdef f()", "cpdef inline int f(int a)"),
             ("cdef int f(int a)", "cdef public api f()", "cdef public api int f(int a)"),
-            ("cpdef int f(int a)", "cdef Vec* f(int b)", "cdef Vec* f(int b)"),
+            ("cpdef int f(int a)", "cdef Vec* f(long a, int b)", "cdef Vec* f(long a, int b)"),
             ("cdef int f(int a) except +", "cdef int f(int a, int b=2)", "cdef int f(int a, int b=2) except +"),
             ("cdef int f(int a) except +", "cdef int f() except +raise_it nogil",
              "cdef int f(int a) except +raise_it nogil"),
@@ -601,6 +605,14 @@ class TestHeaders:
         result = f"cdef extern from *:\n    {code}\n    int a()\n    int b()\n"
         exactly(original, f"cdef extern from *:\n    {code}\n    int b()\n", result)
         exactly(result, f"cdef extern from *:\n    {code.replace('1', '2')}\n", result.replace("1", "2"))
+        # a block with other code is one more
+        other = f"cdef extern from *:\n    {code.replace('b', 'c')}\n    int c()\n"
+        message = refused(result, other, cython=True)
+        assert "patch.py:1: the C code of `cdef extern from *:` in line 1 has `b` in it, and the one in the" in message
+        exactly(result, f"insert_after('cdef extern from *: ...', {other!r})", result + other)
+        both = code.replace("{ return 1; }", "{ return 1; }\n    static int c(void) { return 2; }")
+        added = f"cdef extern from *:\n    {both}\n    int c()\n"
+        exactly(result, added, result.replace(code, both) + "    int c()\n")
 
 
 def test_settings():
@@ -649,6 +661,103 @@ class TestOrder:
     def test_a_declaration_goes_above_what_uses_it(self):
         original = "def f(n):\n    for i in range(n):\n        a(i)\n"
         exactly(original, "@modify\ndef f():\n    cdef int i", original.replace("    for", "    cdef int i\n    for"))
+
+    @pytest.mark.parametrize(
+        ("original", "patch", "result"),
+        [
+            # a C function can set what it gets with an `&`
+            ("cdef int a\nstart(&a)\nuse(a)", "a = 2", "cdef int a\nstart(&a)\na = 2\nuse(a)"),
+            ("cdef int a\ncdef int b\nread(x, &a, &b)\ny = 1", "c = a * b\ny = ...",
+             "cdef int a\ncdef int b\nread(x, &a, &b)\nc = a * b\ny = 1"),
+            # what is declared has a value, but it's better to set it first
+            ("cdef int a\nx = 1\nuse(a)", "a = 2", "cdef int a\na = 2\nx = 1\nuse(a)"),
+            ("cdef int a\nx = 1\nuse(a)", "use(a)\na = 2", "cdef int a\nx = 1\nuse(a)\na = 2"),
+            # these are constants too
+            ("import a\nx = 1", "cdef int b = <int>100\ncdef char* c = NULL",
+             "import a\ncdef int b = <int>100\ncdef char* c = NULL\nx = 1"),
+            ("import a\nx = 1", "cdef:\n    int b = 100", "import a\ncdef:\n    int b = 100\nx = 1"),
+            # the items of an enum are names of the file
+            ("import a\nx = 1\ncdef enum E:\n    BIG = 4\ny = 2", "cdef int t[BIG]",
+             "import a\nx = 1\n\ncdef enum E:\n    BIG = 4\ny = 2\ncdef int t[BIG]"),
+            ("import a\nx = 1", "cdef int t[BIG]\ncdef enum E:\n    BIG = 4",
+             "import a\nx = 1\n\ncdef enum E:\n    BIG = 4\ncdef int t[BIG]"),
+        ],
+    )  # fmt: skip
+    def test_values(self, original, patch, result):
+        exactly(f"{original}\n", patch, f"{result}\n")
+
+    @pytest.mark.parametrize(
+        ("original", "patch", "result"),
+        [
+            ("def f(a): pass\ndef g(a): pass", "ctypedef char T\n@modify\ndef g(T a): ...\n@modify\ndef f(T a): ...",
+             "ctypedef char T\n\ndef f(T a): pass\n\ndef g(T a): pass"),
+            ("import a\ndef f(): pass\nx = f()\ncdef extern from 'a.h':\n    ctypedef int T\ny = 1",
+             "@override\ndef f(): return b\ncdef T b = 5",
+             "import a\ndef f(): return b\nx = f()\ncdef extern from 'a.h':\n    ctypedef int T\ncdef T b = 5\ny = 1"),
+            ("cdef class A:\n    def __cinit__(self): f(b)\nx = 1\ny = A()", "b = g()",
+             "cdef class A:\n    def __cinit__(self): f(b)\nx = 1\nb = g()\ny = A()"),
+            # Cython only knows a `DEF` from there on, also in functions.
+            ("def f(): return 1\ndef g(): return 2",
+             "DEF N = 8\n@override\ndef g(): return N\n@override\ndef f(): return N",
+             "DEF N = 8\ndef f(): return N\ndef g(): return N"),
+            # A call sets it.
+            ("cdef int n\ndef f():\n    global n\n    n = 2\ndef g(): return 1\nf()\nx = 1",
+             "@override\ndef g(): return 2\nn = 3",
+             "cdef int n\ndef f():\n    global n\n    n = 2\ndef g(): return 2\nf()\nn = 3\nx = 1"),
+        ],
+    )  # fmt: skip
+    def test_above_what_needs_it(self, original, patch, result):
+        """But not above what it needs itself."""
+        assert patched(original, patch, cython=True) == patch_source(result, "", cython=True)
+
+    @pytest.mark.parametrize(
+        ("code", "new", "result"),
+        [
+            ("int a|start()\na = f(x)\nuse(a)", "start()\nlog(a)", "start()\na = f(x)\nlog(a)\nuse(a)"),
+            ("int a|start()\nif x:\n    a = 1\nuse(a)", "start()\nlog(a)", "start()\nif x:\n    a = 1\nlog(a)\nuse(a)"),
+            ("int a|x = 1\nread(&a)\nuse(a)", "a = 2", "x = 1\nread(&a)\na = 2\nuse(a)"),
+            ("int a|x = 1\nuse(a)", "a = 2\n...", "a = 2\nx = 1\nuse(a)"),
+            ("int a|x = 1\nuse(a)", "a = 2", None),
+        ],
+    )  # fmt: skip
+    def test_a_variable_without_a_value(self, code, new, result):
+        """It's the same if it's in a ``cdef:`` block. That it is declared there doesn't give it a value."""
+        declared, body = code.split("|")
+        for start in f"cdef {declared}", f"cdef:\n    {declared}\n    int b":
+            original, patch = (in_function(part) for part in (f"{start}\n{body}", new))
+            if result:
+                exactly(original, f"@modify\n{patch}", in_function(f"{start}\n{result}") + "\n")
+            else:
+                said = refused(original, f"@modify\n{patch}", cython=True)
+                assert f"`a` is used in line {original.count(chr(10)) + 1}, so it isn't clear where this goes" in said
+
+    def test_a_variable_of_a_file_without_a_value(self):
+        for start in "cdef int a", "cdef:\n    int a\n    int b":
+            exactly(f"import c\n{start}\nx = 1\nuse(a)\n", "a = 2", f"import c\n{start}\na = 2\nx = 1\nuse(a)\n")
+        # these have a value from C
+        for start in "cdef extern from 'a.h':\n    int a", "cdef enum:\n    a":
+            exactly(f"import c\nx = 1\n{start}\ny = 1\n", "y = ...\nz = a", f"import c\nx = 1\n{start}\ny = 1\nz = a\n")
+
+    @pytest.mark.parametrize(
+        ("declared", "fill"),
+        [
+            ("cdef int a[2]", "a[0] = 1\na[1] = 2"),
+            ("cdef struct P:\n    int x\ncdef P a", "a.x = 1"),
+            ("from libcpp.vector cimport vector\ncdef vector[int] a", "a.push_back(1)"),
+        ],
+    )
+    def test_what_is_filled_part_by_part(self, declared, fill):
+        """All of a new value goes below that, or else the parts of the old one would stay."""
+        original = f"{written(declared)}{fill}\n"
+        exactly(f"{original}x = 1\n", "a = b.c()", f"{original}a = b.c()\nx = 1\n")
+
+    def test_a_c_variable_in_a_function(self):
+        original = "from a cimport p\ncdef int a\ncdef char b[9]\ndef f(x):\n    p(&a, b)\n    return a, b\n"
+        for new in "int a", "char b[9]":  # the call sets the first one, and there is always room for the other one
+            result = original.replace("    p(", f"    cdef {new}\n    p(")
+            exactly(original, f"@modify\ndef f(x):\n    cdef {new}", patch_source(result, "", cython=True))
+        message = refused(original.replace("&a", "a"), "@modify\ndef f(x):\n    cdef int a", cython=True)
+        assert "patch.py:3: with this patch, `a` is a name of `f` itself, and line 5 uses it" in message
 
     def test_new_code_can_use_what_is_declared(self):
         """That a variable is declared doesn't run, so it can be above code that has to be the first."""
@@ -806,8 +915,8 @@ def test_new_text_stays_in_its_string():
 def test_what_cannot_be_read_stays_as_it_is():
     """An original can have anything in it, like the ``print`` of Python 2 or a template."""
     original = "x = `y`\nprint 'a', x\nif x <> 1:\n    y = 1\n@z\nwhat is this\ny = 2\n"
-    result = "x = `y`\nprint 'a', x\nif x <> 1:\n    y = 1\n@z\nwhat is this\ny = 3\nz = 1\n"
-    assert patched(original, "y = 3\nz = 1", cython=True) == result
+    result = "x = `y`\nprint 'a', x\nif x <> 1:\n    y = 1\n@z\nwhat is this\ny = 3\na = 1\n"
+    assert patched(original, "y = 3\na = 1", cython=True) == result
 
 
 def test_edits_of_what_cannot_be_read():

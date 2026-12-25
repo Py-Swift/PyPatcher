@@ -17,6 +17,8 @@ WILD = ast.Expr(ast.Constant(...))
 CYTHON = "__cy_"
 #: What it puts in front of the module of a ``cimport``.
 CIMPORT = f"{CYTHON}cimport__"
+#: A name that stands in for some Cython, by its kind and number.
+STAND_IN = re.compile(r"_cy([A-Z])(\d*)_")
 
 
 def parse(code: str) -> ast.Module:
@@ -62,6 +64,16 @@ def outside_of(root: ast.AST, block: list[Any]) -> list[Any]:
             if found := outside_of(node, block):
                 return [*found, root]
     return []
+
+
+def shares_names(node: Any) -> bool:
+    """Whether the names in a class are names of the file too, like the items of a ``cdef enum``."""
+    return getattr(node, "shares_names", False)
+
+
+def has_value(node: Any) -> bool:
+    """Whether a declaration is for something that has a value, like those in an enum or a ``cdef extern`` block."""
+    return getattr(node, "has_value", False)
 
 
 def next_branch(node: ast.If) -> ast.If | None:

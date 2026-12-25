@@ -12,6 +12,7 @@ from ._cython import Cython
 from ._edits import Original, Place
 from ._errors import PatchError, in_lines
 from ._merger import Merger
+from ._own import OwnNames
 from ._patchfile import PatchFile
 from ._python import Python
 from ._statements import names_set
@@ -52,7 +53,7 @@ class Patcher:
         self.original_name = original_name
         self.text = patch if self.patch.is_new_file else _clean(original or "")
         tree = self.patch.tree if self.patch.is_new_file else self.language.read_file(self.text, original_name)
-        self.original = Original(self.text, tree, self.language)
+        self.original = Original(self.text, tree, self.language, is_stub=original_name.endswith(".pyi"))
 
     @property
     def is_empty(self) -> bool:
@@ -73,7 +74,9 @@ class Patcher:
                 if self.patch.is_new_file:
                     tree.body = self.patch.new(tree.body, names)
                 else:
+                    own_names = OwnNames(self.original)
                     Merger(self.patch, self.patch.tree.body, Place(tree, (), self.original), names).run()
+                    own_names.check(self.patch.name)
                 return self._written(tree)
         finally:
             sys.setrecursionlimit(limit)

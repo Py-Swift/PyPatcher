@@ -664,6 +664,22 @@ def test_refused(patch, message):
     assert message in refused(ORIGINAL, patch)
 
 
+@pytest.mark.parametrize("marker", ["", "@override\n", "@add\n"])
+@pytest.mark.parametrize("code", ["...\n    b()", "b()\n    ...", "b = ...\n    c()"])
+def test_dots_in_all_of_the_code(marker, code):
+    """They would be in the file, in place of the old code that they stand for in a function with @modify."""
+    original = "x = 1" if marker == "@add\n" else "def f(a):\n    c()\n    return a"
+    message = refused(original, f"{marker}def f(a):\n    {code}")
+    assert "`...` stands for what is there, but this is all of the code of `f`. Use @modify to change a part" in message
+    assert message.endswith("If it is meant to be in the file, write `Ellipsis`")
+
+
+@pytest.mark.parametrize("code", ["...", "'Doc.'\n    ...", "if b: ...", "b = Ellipsis\n    c()", "return b[..., 0]"])
+def test_dots_that_stand_for_nothing(code):
+    patch = f"def f(a):\n    {code}"
+    check("def f(a):\n    c()\n    return a", patch, patch)
+
+
 def test_more_than_one():
     twice = "def f(): ...\ndef f(): ...\n"
     assert "there is more than one `f`, in lines 1 and 2" in refused(twice, "@override\ndef f(): ...")

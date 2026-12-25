@@ -13,7 +13,7 @@ class TestAssignments:
         ("original", "patch", "result"),
         [
             ("x = 1\ny = 2", "x = 3", "x = 3\ny = 2"),
-            ("x = 1", "y = 2", "x = 1\ny = 2"),
+            ("x = 1", "y = 2", "y = 2\nx = 1"),
             ("x: int = 1", "x = 2", "x: int = 2"),
             ("x: int = 1", "x: float", "x: float = 1"),
             ("x = 1", "x: int = ...", "x: int = 1"),
@@ -426,6 +426,15 @@ class TestOrder:
         assert "patch.py:3: it isn't clear if this goes in the place of line 2, or below it." in message
         check(original, patch.replace("    ", "    ...\n    "), f"{original}\n    {name} = clean({name})")
 
+    def test_one_more_step_of_a_chain(self):
+        """The lines around it have to say which one it is, if the file has more of them."""
+        original = "def f(x):\n    x = x.a('&')\n    x = x.a('<')\n    return x"
+        patch = "@modify\ndef f(x):\n    x = x.a('&')\n    x = x.a('>')"
+        message = "patch.py:4: it isn't clear if this goes in the place of line 3, or below it."
+        assert message in refused(original, patch)
+        check(original, f"{patch}\n    return x", original.replace("'<'", "'>'"))
+        check("x = a()\nx = x.a('&')\nb(x)", "x = x.a('>')", "x = a()\nx = x.a('>')\nb(x)")
+
     def test_one_more_step_in_a_place(self):
         """The patch says where it goes, but not if the line that is there stays."""
         original = "x = 1\na()\nx = 2\nb()"
@@ -657,7 +666,7 @@ class TestImports:
         check(original, patch, result)
 
     def test_not_a_place_for_other_code(self):
-        check("import a\nx = 1\ny = 1", "import b\nz = 1", "import a\nimport b\nx = 1\ny = 1\nz = 1")
+        check("import a\nx = 1\ny = 1", "import b\nz()", "import a\nimport b\nx = 1\ny = 1\nz()")
         check(
             "import a\ndef f(): ...\ndef g(): ...",
             "@modify\ndef f(): ...\nimport a, b\ndef new(): ...",
@@ -694,7 +703,7 @@ class TestImports:
 class TestTheEnd:
     def test_the_main_block_stays_last(self):
         original = "x = 1\nif __name__ == '__main__': run()"
-        check(original, "y = 1", "x = 1\ny = 1\nif __name__ == '__main__': run()")
+        check(original, "y()", "x = 1\ny()\nif __name__ == '__main__': run()")
         check(original, "if __name__ == '__main__': ...\ndone()", original + "\ndone()")
 
 
@@ -730,7 +739,7 @@ class TestWholeFiles:
 
     def test_long_ones(self):
         long = "x = " + " + ".join(["a"] * 600)
-        assert patched(long, "y = 1") == long + "\ny = 1\n"
+        assert patched(long, "y = 1") == f"y = 1\n{long}\n"
         many = "if a == 0:\n    b()\n" + "".join(f"elif a == {n}:\n    b()\n" for n in range(1, 300))
         assert patched("", many) == many
         chain = "a" + ".b(1)" * 200
@@ -739,4 +748,4 @@ class TestWholeFiles:
     def test_no_warnings(self):
         with warnings.catch_warnings():
             warnings.simplefilter("error")
-            assert patched("x = '\\d'", "y = '\\d'") == "x = '\\\\d'\ny = '\\\\d'\n"
+            assert patched("x = '\\d'", "y = '\\d'") == "y = '\\\\d'\nx = '\\\\d'\n"

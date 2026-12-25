@@ -89,7 +89,7 @@ class Lookup:
                 f"the patch has more than one `{self._header(node)}`, and it isn't clear which one is about "
                 f"{in_lines([options[0].lineno])}. Write some of the code in there too, or a `...` for it"
             )
-        if targets(node) and uses_itself(node) and not _is_alike(node.value, options[0].value):
+        if targets(node) and uses_itself(node) and not self._is_the_same_step(node, options[0]):
             raise self._in_place_or_below(options[0])
         return options
 
@@ -242,6 +242,24 @@ class Lookup:
             if [self._places[other] for other in beside] == [self._places[old] + step]:
                 return True
         return self._is_beside(node, old)
+
+    def _is_the_same_step(self, node: Any, old: Any) -> bool:
+        """Whether an ``x = clean(x)`` is a new version of the one that is there, and not one more.
+
+        It is if it's made the same way. If the file has more steps like that, like one ``x = x.replace(…)`` after the
+        other, the patch also needs to have what is right above and below it.
+        """
+        steps = [other for other in self._places if _has_same_targets(node, other) and uses_itself(other)]
+        alike = [other for other in steps if _is_alike(node.value, other.value)]
+        nodes = list(self._options)
+        at, place = nodes.index(node), self._places[old]
+        beside = [
+            [self._places[other] for other in self._options[nodes[at + step]]] == [place + step]
+            if 0 <= at + step < len(nodes)
+            else not 0 <= place + step < len(self._places)
+            for step in (-1, 1)
+        ]
+        return old in alike and (len(alike) == 1 or all(beside))
 
     def _is_beside(self, node: Any, old: Any) -> bool:
         """Whether the function, class or import that is next to it in the patch is there too."""

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import builtins
 import copy
 import re
 import warnings
@@ -26,6 +27,8 @@ _DEFINITION = re.compile(
 
 class Python:
     name = "Python"
+    #: The names that every file has a value for.
+    always_there = frozenset({*vars(builtins), "__annotations__", "__cached__", "__file__", "__path__"})
 
     def encoding(self, lines: list[str]) -> str:
         """The encoding of a file that starts with these two lines."""
@@ -88,6 +91,14 @@ class Python:
 
     def is_c_variable(self, node: Any) -> bool:
         """Whether a statement is like ``cdef int x``, which can only be about a name."""
+        return False
+
+    def is_for_compiler(self, node: Any) -> bool:
+        """Whether a statement gives a name that only the code below it has, also that in functions."""
+        return False
+
+    def has_room(self, node: Any) -> bool:
+        """Whether a declaration without a value is enough to use something, like the one of a C array."""
         return False
 
     def has_text(self, node: Any) -> bool:

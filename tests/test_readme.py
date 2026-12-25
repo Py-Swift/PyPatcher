@@ -20,4 +20,4 @@ def test_example(example):
 
 
 def test_there_are_examples():
-    assert len(EXAMPLES) == README.count("Result:") == 4
+    assert len(EXAMPLES) == README.count("Result:") == 5

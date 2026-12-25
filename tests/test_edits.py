@@ -104,6 +104,10 @@ class TestReplace:
             ("a()\nb()\nc()\nd()", "...\nc()", "...\nx()", "a()\nb()\nx()\nd()"),
             ("a()\nm()\nx()\nm()\nb()", "a()\n...\nm()\n...\nb()", "c()", "c()"),
             ("if a or b or a: x()", "... or a", "... or c", "if a or b or c: x()"),
+            # these are just what they say
+            ("x: int = 1", "int", "Callable[..., int]", "x: Callable[..., int] = 1"),
+            ("x = a[0]", "a[0]", "a[..., 0]", "x = a[..., 0]"),
+            ("f(a)", "f(a)", "g(Ellipsis)", "g(Ellipsis)"),
         ],
     )  # fmt: skip
     def test_three_dots(self, original, old, new, result):
@@ -134,6 +138,8 @@ class TestReplace:
             ("a()\nx()\nb()\ny()\nb()", "a()\n...\nb()", "c()", "in more than one way"),
             ("a()\na()\nx()\nb()", "a()\n...\nb()", "c()", "in more than one way"),
             ("a()\nx()\na()\ny()", "a()\n...", "c()", "in more than one way"),
+            ("f(a)", "f(a)", "g(...)", "patch.py:1: the new code has a `...`, and nothing in the old code that it can "
+             "stand for. Write one in the old code too, or `Ellipsis` if it is meant to be in the file"),
         ],
     )  # fmt: skip
     def test_three_dots_refused(self, original, old, new, message):
@@ -399,6 +405,10 @@ class TestRemove:
         assert message in refused("def f(a, b: int = 1): ...", "remove('b: int')")
         message = refused("def f(a, b: int = 1): ...", "remove('b=2')")
         assert "The header of `f` has `b: int = 1`. Write the new header" in message
+        assert "The header of `g` has it" in refused("def f(b=1): ...\ndef g(b=2): ...", "remove('b=2')")
+        message = refused("from a import b, c", "remove('b')")
+        assert message.endswith("`b` is not in the file. The import in line 1 has it. Write `from a import b`")
+        check("from a import b, c", "remove('from a import b')", "from a import c")
 
     def test_positional_and_named_arguments_at_once(self):
         message = "positional and `name=value` arguments, and one edit can't be about both. Write all of the call"
@@ -555,7 +565,7 @@ class TestLines:
     def test_replace(self):
         assert self.edited("replace_line(line=3, code='b = 2')") == self.result("(a +\n                 1)", "2")
         assert self.edited("replace_line(5, 'if x:')") == self.result("if b", "if x")
-        assert self.edited("replace_line(6, 'c = 3\\nd = 4')") == self.result("c = 1", "c = 3; d = 4")
+        assert self.edited("replace_line(6, 'c = 3\\ne = 4')") == self.result("c = 1", "c = 3; e = 4")
         assert self.edited("replace_line(8, 'elif x:')") == self.result("elif d", "elif x")
         assert self.edited("replace_line(10, 'return 1')") == self.result("return c", "return 1")
 

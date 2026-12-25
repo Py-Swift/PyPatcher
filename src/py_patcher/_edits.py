@@ -56,10 +56,11 @@ class Span(NamedTuple):
 class Original:
     """The file that is patched."""
 
-    def __init__(self, text: str, tree: ast.Module, language: Python):
+    def __init__(self, text: str, tree: ast.Module, language: Python, is_stub: bool = False):
         self.text = text
         self.tree = tree
         self.language = language
+        self.is_stub = is_stub  #: whether it's a ``.pyi``, in which the order of the code doesn't matter
         self.lines = split_lines(text)
         self.new: set[ast.AST] = set()  #: every node of the patch that is in the tree now
         self.said: dict[ast.AST, int] = {}  #: the statements that the patch has too, with their line there
@@ -479,6 +480,12 @@ class Place:
             return f". There is {' and '.join(there)}" if there else ""
         if there := [line for node in self._parts() if language.has_words(node, old) and (line := line_of(node))]:
             return f". It's a part of {in_lines(there)} that can't be changed alone. Write more of the code around it"
+        for node in self._parts():
+            for alias in node.names if isinstance(node, ast.Import | ast.ImportFrom) and line_of(node) else ():
+                if old.strip() in (alias.name, alias.asname):
+                    alone = copy.copy(node)
+                    alone.names = [alias]
+                    return f". The import in {in_lines([node.lineno])} has it. Write `{language.unparse(alone)}`"
         call = self._reading_of(f"_({old}\n)")
         if is_mixed(call):
             pattern = ast.Call(ast.Constant(...), [ast.Constant(...), *call.args, ast.Constant(...)], call.keywords)
@@ -487,14 +494,18 @@ class Place:
         function = self._reading_of(f"def _({old}\n): ...")
         if not isinstance(function, DEFINITIONS[:2]):
             return ""
+        found: list[tuple[list[str], Any]] = []  # each function, with the parameters that have another default there
         for node in ast.walk(self.node):
             if isinstance(node, DEFINITIONS[:2]) and _has_parameters(node, function):
                 its = parameters(node)
                 others = [name for name, (_, default) in parameters(function).items()
                           if default and ast.dump(default) != ast.dump(its[name][1] or ast.Pass())]  # fmt: skip
-                said = f"`{', '.join(self._parameter(node, name) for name in others)}`" if others else "it"
-                return f". The header of `{node.name}` has {said}. Write the new header, all of it, under a @modify"
-        return ""
+                found.append((others, node))
+        if not found:
+            return ""
+        others, node = min(found, key=lambda one: len(one[0]))
+        said = f"`{', '.join(self._parameter(node, name) for name in others)}`" if others else "it"
+        return f". The header of `{node.name}` has {said}. Write the new header, all of it, under a @modify"
 
     def _reading_of(self, code: str) -> Any:
         """The one statement or expression that some code is, None if it isn't that."""
@@ -725,7 +736,22 @@ def _checked(code: list[Any]) -> list[Any]:
             "the new code has a `...` for a block, and nothing in the old code that it can stand for. "
             "Write `pass` for an empty block"
         )
+    if any(map(_has_new_hole, code)):
+        raise PatchError(
+            "the new code has a `...`, and nothing in the old code that it can stand for. Write one in the old code "
+            "too, or `Ellipsis` if it is meant to be in the file"
+        )
     return code
+
+
+def _has_new_hole(node: Any) -> bool:
+    """Whether a part of new code is a ``...`` of the patch. In a function, a type or an ``x[...]`` it's real code."""
+    if isinstance(node, DEFINITIONS) or (isinstance(node, ast.AnnAssign) and hole(node.value)):
+        return False
+    if isinstance(node, ast.Constant):
+        return hole(node) is not None and not line_of(node)
+    parts = [node.value] if isinstance(node, ast.Subscript) else ast.iter_child_nodes(node)
+    return any(map(_has_new_hole, parts))
 
 
 # MARK: - Branches of an `if`
@@ -767,7 +793,7 @@ class _Shortened(ast.NodeTransformer):
     def visit_Set(self, node: ast.Set) -> ast.expr:
         """``{}`` would be a dict."""
         self.generic_visit(node)
-        return node if node.elts else ast.Call(ast.Name("set"), [], [])
+        return node if node.elts else ast.Call(ast.Name("set", ast.Load()), [], [])
 
     def visit_JoinedStr(self, node: Any) -> ast.expr:
         """An f-string has no empty text."""

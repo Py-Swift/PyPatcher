@@ -20,6 +20,7 @@ from ._python import Python
 from ._reading import read_code
 from ._tokens import Line, error, logical_lines, texts, tokens_of
 from ._translation import (
+    C_TYPES,
     CODE,
     DECLARATIONS,
     DECLARE,
@@ -33,9 +34,8 @@ from ._translation import (
     Translation,
     is_only_a_type,
 )
-from ._tree import CIMPORT, DEFINITIONS, blocks, parse
+from ._tree import CIMPORT, DEFINITIONS, STAND_IN, blocks, parse
 
-_STAND_IN = re.compile(r"_cy([A-Z])(\d*)_")
 #: What comes after the name in an ``except A, b``, for as long as that is Python.
 _WITH_COMMA = "_cyE_"
 #: What is in front of the name of a function or class: words like `cdef inline`, and its type.
@@ -44,7 +44,16 @@ _WORDS = re.compile(rf"((?:(?:{'|'.join((*DECLARE, *MODIFIERS))}|class|cppclass)
 _EXCEPTION = re.compile(rf" *\b(?:noexcept\b|except\b(?: *(?:\?|\+(?: *\*)?|\*))?(?: *{HOLE})?)")
 _GIL = re.compile(r" *\b(?:nogil|with gil)\b")
 #: These go first in an `else` that has to stay one: that of an `IF`, and that of an `if` with an `IF` in it.
-_ELSE = {is_for_compiler: ast.Expr(ast.Name(name)) for is_for_compiler, name in ((True, "_cyL_"), (False, "_cyM_"))}
+_ELSE = {True: ast.Expr(ast.Name("_cyL_", ast.Load())), False: ast.Expr(ast.Name("_cyM_", ast.Load()))}
+
+#: The types that can be in an expression, like in a ``sizeof(…)``, and what an ``IF`` can use.
+_C_NAMES = {*C_TYPES, *(f"UNAME_{name}" for name in ("SYSNAME", "NODENAME", "RELEASE", "VERSION", "MACHINE"))}
+#: The types of numbers and Python objects.
+_NEEDS_VALUE = re.compile(
+    r"(?:(?:\w+\.)?(?:public|readonly|const|volatile|unsigned|signed|char|short|int|long|float|double|complex|bint|"
+    r"\w*size_t|u?int\w*_t|float\d+_t|Py_\w+|object|type|list|dict|set|frozenset|tuple|str|bytes|bytearray|unicode|"
+    r"basestring|ndarray)(?:\[.*\])? ?)+"
+)
 
 #: What code can be in each kind of block. The first is what it most likely is.
 _KINDS = {
@@ -74,6 +83,7 @@ class _StandIn(NamedTuple):
 
 class Cython(Python):
     name = "Cython"
+    always_there = Python.always_there | {"NULL", "sizeof", "typeid", *_C_NAMES}
 
     def __init__(self) -> None:
         self.names = StandIns()
@@ -117,13 +127,20 @@ class Cython(Python):
             if isinstance(node, ast.stmt):  # a string over more than one line is a name in the first one
                 line = lines[bisect_right(lines, node.end_lineno or 0, key=lambda line: line.first) - 1]
                 node.end_lineno = max(node.end_lineno or 0, line.last)
+            if self._has_values(node):
+                inner: Any
+                for inner in ast.walk(node):
+                    inner.has_value = True
             for handler in getattr(node, "handlers", ()):
                 if handler.name and handler.name.endswith(_WITH_COMMA):
                     handler.name = handler.name.removesuffix(_WITH_COMMA)
                     handler.has_comma = True
             if isinstance(node, DEFINITIONS):
-                if match := _STAND_IN.fullmatch(node.name):  # a C++ operator
+                if match := STAND_IN.fullmatch(node.name):  # a C++ operator
                     node.name = self.names.texts[int(match[2])][0]
+                if self._words(node)[-1:] == ["enum"]:
+                    enum: Any = node
+                    enum.shares_names = True
                 if self.is_declaration(node):
                     node.body[0].lineno = node.lineno
 
@@ -194,9 +211,9 @@ class Cython(Python):
                 found.append(part if part[0] else old_part)
             found.insert(0, after if after[0].strip() else old_after)
             parts[2] = "".join(text for text, _ in found), [code for _, codes in found for code in codes]
-        merged: ast.expr = ast.Name(self.names.name(mine.kind, *(text for text, _ in parts)))
+        merged: ast.expr = ast.Name(self.names.name(mine.kind, *(text for text, _ in parts)), ast.Load())
         for code in [code for _, codes in parts for code in codes]:
-            merged = ast.Subscript(merged, code)
+            merged = ast.Subscript(merged, code, ast.Load())
         return super().merged(merged, old)
 
     def is_declaration(self, node: Any) -> bool:
@@ -209,28 +226,43 @@ class Cython(Python):
         stand_in = self._stand_in(node.annotation) if isinstance(node, ast.AnnAssign) else None
         return stand_in is not None and stand_in.kind == "D"
 
+    def is_for_compiler(self, node: Any) -> bool:
+        """A ``DEF`` is like that."""
+        stand_in = self._stand_in(node.annotation) if isinstance(node, ast.AnnAssign) else None
+        return stand_in is not None and stand_in.kind == "D" and stand_in.texts[0].startswith("DEF ")
+
+    def has_room(self, node: Any) -> bool:
+        """An array, a struct and a C++ object have that. A number, a pointer and a Python object need a value."""
+        said = self.header(node) if self.is_c_variable(node) else ""
+        type_ = said.removeprefix("cdef ").rpartition(" ")[0]
+        is_pointer_or_view = "*" in said or ":" in said
+        return said.endswith("]") or not (not type_ or is_pointer_or_view or _NEEDS_VALUE.fullmatch(type_))
+
     def has_text(self, node: Any) -> bool:
         """The string in an extern block is C code."""
-        if isinstance(node, ast.With) and (stand_in := self._stand_in(node.items[0].context_expr)):
-            return stand_in.kind == "B" and "extern" in stand_in.texts[0]
-        return super().has_text(node)
+        return "extern" in self._block_words(node) or super().has_text(node)
+
+    def _has_values(self, node: Any) -> bool:
+        """Whether what is declared in a block has a value, because it's the item of an enum, or from C code."""
+        return not {"enum", "extern"}.isdisjoint(self._block_words(node)) or "enum" in self._words(node)
+
+    def _block_words(self, node: Any) -> list[str]:
+        """The words in front of a block of declarations, like ``cdef extern from``, nothing for other blocks."""
+        stand_in = self._stand_in(node.items[0].context_expr) if isinstance(node, ast.With) else None
+        return stand_in.texts[0].split() if stand_in and stand_in.kind == "B" else []
 
     def kinds_in(self, nodes: list[Any]) -> tuple[str, ...]:
         for node in nodes:
-            if isinstance(node, ast.With):
-                stand_in = self._stand_in(node.items[0].context_expr)
-                if stand_in and stand_in.kind == "B":
-                    return _KINDS[ENUM if stand_in.texts[0].split()[-1] == "enum" else DECLARATIONS]
+            if words := self._block_words(node):
+                return _KINDS[ENUM if words[-1] == "enum" else DECLARATIONS]
             if isinstance(node, ast.ClassDef):
-                words = [word for keyword in node.keywords if keyword.arg == "__cy__"
-                         for word in self._stand_in(keyword.value).texts[0].split()]  # type: ignore[union-attr]  # fmt: skip
-                return _KINDS[next((TYPES[word] for word in words if word in TYPES), CODE)]
+                return _KINDS[next((TYPES[word] for word in self._words(node) if word in TYPES), CODE)]
             if isinstance(node, DEFINITIONS):
                 break
         return _KINDS[CODE]
 
     def with_text(self, value: Any, old: str, new: str) -> tuple[int, Any]:
-        match = _STAND_IN.fullmatch(value) if isinstance(value, str) else None
+        match = STAND_IN.fullmatch(value) if isinstance(value, str) else None
         if not match:
             return super().with_text(value, old, new)
         count, text = _literals.with_text(self.names.texts[int(match[2])][0], old, new)
@@ -242,7 +274,7 @@ class Cython(Python):
         hidden = []
         for node in parts:
             if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                match = _STAND_IN.fullmatch(node.value)
+                match = STAND_IN.fullmatch(node.value)
                 text = self.names.texts[int(match[2])][0] if match else ""
                 is_formatted = bool(text) and any(map(_literals.is_formatted, tokens_of(text)))
                 is_part = text.replace(" ", "") != code.replace(" ", "")  # and not all of it
@@ -260,7 +292,7 @@ class Cython(Python):
         return hidden
 
     def has_words(self, node: Any, code: str) -> bool:
-        match = _STAND_IN.fullmatch(node.id) if isinstance(node, ast.Name) else None
+        match = STAND_IN.fullmatch(node.id) if isinstance(node, ast.Name) else None
         if not match or not match[2]:
             return False
         return any(_is_part(code.split(), text.split()) for text in self.names.texts[int(match[2])])
@@ -268,7 +300,7 @@ class Cython(Python):
     # MARK: - Writing
 
     def check(self, code: str) -> ast.Module:
-        if left := _STAND_IN.search(code):
+        if left := STAND_IN.search(code):
             raise error("this can't be written as Cython", code, left.start())
         return self.parse(code, strict=True)
 
@@ -330,7 +362,7 @@ class Cython(Python):
         code = re.sub(r"\b(\w++): _cyD(\d+)_", declaration, code)
         code = re.sub(r"(?m)^( *)except (.*) as (\w+)_cyE_:$", r"\1except \2, \3:", code)
         code = re.sub(r"(?m)^( *)raise _cyR\d+_ \*\* \((.*)\)$", r"\1raise \2", code)
-        code = re.sub(r"_cyO(?P<number>\d+)_ \*\* ", text, code)
+        code = re.sub(r"_cy[OW](?P<number>\d+)_ \*\* ", text, code)
         code = re.sub(r"\*_cyA\d+_", "...", code)
         return re.sub(r"(?P<quote>'|\"{3}|\"|)_cyV(?P<number>\d+)_(?P=quote)", text, code)
 
@@ -342,11 +374,16 @@ class Cython(Python):
         while isinstance(node, ast.Subscript):
             codes.append(node.slice)
             node = node.value
-        match = _STAND_IN.fullmatch(node.id) if isinstance(node, ast.Name) else None
+        match = STAND_IN.fullmatch(node.id) if isinstance(node, ast.Name) else None
         if not match or not match[2]:
             return None
         parts = self.names.texts[int(match[2])]
         return _StandIn(match[1], parts, codes[::-1]) if sum(map(_holes, parts)) == len(codes) else None
+
+    def _words(self, node: Any) -> list[str]:
+        """The words in front of the name of a class, like ``cdef enum``. None for one that is Python."""
+        values = [keyword.value for keyword in getattr(node, "keywords", ()) if keyword.arg == "__cy__"]
+        return [word for value in values if (words := self._stand_in(value)) for word in words.texts[0].split()]
 
     def _is_for_compiler(self, node: ast.AST) -> bool:
         """Whether this is an ``IF``, and not an ``if``."""
@@ -391,21 +428,22 @@ class Cython(Python):
             start, *end = self._filled(loop)  # `for i from 0 <= i < n`, or `for 0 <= i < n`
             header = f"{start}{self.unparse(node.target)}{end[0]}" if end else start
             again = copy.copy(node)
-            again.target, again.iter = ast.Name("_"), ast.Name(self.names.name("B", header, key=("=", header)))
+            again.target = ast.Name("_", ast.Store())
+            again.iter = ast.Name(self.names.name("B", header, key=("=", header)), ast.Load())
             return again
         if getattr(node, "has_comma", False):  # `except A, b`, where `b` stays there after that
             handler: Any = copy.copy(node)
             handler.name, handler.has_comma = handler.name + _WITH_COMMA, False
             return handler
         if is_result and isinstance(node, ast.JoinedStr) and (text := self.names.formatted.get(ast.dump(node))):
-            return ast.Name(self.names.name("V", text, key=("=", text)))
+            return ast.Name(self.names.name("V", text, key=("=", text)), ast.Load())
         if isinstance(node, ast.arg) and node.arg == NAMELESS and (type_ := self._stand_in(node.annotation)):
             # An `f(Node)` is written the same, whether that is a type or a name.
             if "".join(type_.texts).strip() == HOLE and isinstance(type_.codes[0], ast.Name):
                 return ast.arg(type_.codes[0].id)
         if isinstance(node, ast.Subscript) and (stand_in := self._stand_in(node)):
             filled = self._filled(stand_in)
-            return ast.Name(self.names.name(stand_in.kind, *filled, key=("=", *filled)))
+            return ast.Name(self.names.name(stand_in.kind, *filled, key=("=", *filled)), ast.Load())
         return None
 
     def _filled(self, stand_in: _StandIn) -> list[str]:

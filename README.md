@@ -83,11 +83,19 @@ pip install git+https://github.com/Py-Swift/PyPatcher
 The folder with the patches has the same layout as the one with the library:
 
 ```sh
-python -m py_patcher patches the_lib-1.0 --in-place   # change the files in the_lib-1.0
-python -m py_patcher patches the_lib-1.0 -o build     # or write the patched ones to build
+pypatcher patches the_lib-1.0 --in-place   # change the files in the_lib-1.0
+pypatcher patches the_lib-1.0 -o build     # or make a patched copy of it in build
 ```
 
+With `-o` you get the whole library, and `the_lib-1.0` stays as it was. So you can make the wheel from the copy: `pip wheel ./build`. After you have changed a patch, run the same two commands again.
+
 If one of the patches doesn't fit, no file is changed and you get a list of what is wrong. The exit code is 1 then.
+
+With [uv](https://docs.astral.sh/uv/) you don't have to install it first:
+
+```sh
+uvx --from git+https://github.com/Py-Swift/PyPatcher pypatcher patches the_lib-1.0 --in-place
+```
 
 From Python:
 
@@ -112,9 +120,59 @@ Both files are read into a syntax tree, the tree of the original is changed, and
 
 `@merge` and `@modify` are the same. The first one reads better on a class, the second one on a function.
 
-With these two, what you leave out of a header stays as it is. With `def f():` the function keeps its arguments, its return type and its decorators, and with `class X:` the class keeps its bases. What you write replaces that, but a `...` in it is what is there now: `class X(..., Mixin):` adds one more base, and `def f(a, b=..., c=2):` keeps the default of `b`. `@override` and a function without a marker take all of the header from the patch.
+With these two, what you leave out of a header stays as it is. With `def f():` the function keeps its parameters, its return type and its decorators, and with `class X:` the class keeps its bases. What you write replaces that, but a `...` in it is what is there now: `class X(..., Mixin):` adds one more base. If you write parameters, write all of them, also `self`, because the others are gone then. `def f(a, b=..., c=2):` keeps the default of `b`. `@override` and a function without a marker take all of the header from the patch.
 
 Functions and classes are found by their name, also in an `if` or `try` around them. Their order in the patch doesn't matter. If more functions have the same name, like the setter of a property, write the decorator too: `@x.setter`.
+
+## Variables and constants
+
+These need no marker. Write them the way that the file has them.
+
+Original:
+
+```py
+import os
+
+TIMEOUT = 10
+FORMATS = ["png", "jpg"]
+USE_GL = os.name != "nt"
+
+class Image:
+    quality = 75
+```
+
+Patch:
+
+```py
+DEBUG = False
+TIMEOUT = 60
+FORMATS += ["webp"]
+remove("USE_GL = ...")
+
+@merge
+class Image:
+    quality = 90
+    lossless = False
+```
+
+Result:
+
+```py
+import os
+
+DEBUG = False
+TIMEOUT = 60
+FORMATS = ["png", "jpg"]
+FORMATS += ["webp"]
+
+class Image:
+    quality = 90
+    lossless = False
+```
+
+- `TIMEOUT = 60` replaces the value where the file sets it. If the file doesn't set it, it is added. If you want an error then, write `replace("TIMEOUT = ...", "TIMEOUT = 60")`.
+- A new constant goes below the imports at the start of the file, so all of the code can use it. That is a value without a call in it, made of literals, imported names and other new constants.
+- Any other new variable, like `PATTERN = re.compile("a+")`, goes to the end of the file, or above the first code that needs it when the file is imported.
 
 ## The code in them
 
@@ -174,9 +232,10 @@ def load(path, debug=False):
 Write a patch in the same order as the file. New code goes right below the code that is above it in the patch. If the file has nothing of that, it goes right above the code that is below it in the patch. If the patch has nothing of the file around it:
 
 - `config.debug = True` and `LIBS += ["x"]` go right below the lines that set `config` and `LIBS`.
-- Everything else goes to the end, but above a last `return` and above `if __name__ == "__main__":`.
+- A new constant of the file, like `DEBUG = True` or `SEP = os.sep`, goes below the imports at the start.
+- Everything else goes to the end, but above a last `return` and above `if __name__ == "__main__":`. That includes a call like `LIBS.append("x")`, and in a `setup.py` the end is below `setup()`. So write `LIBS += ["x"]` there.
 
-A new import goes below the imports at the start, unless the patch has other code above it. A new C variable goes to the start of its function. New code always stays below what it needs, like an import or the line that sets a name. If the file sets the same name again before anything could use it, you get an error, because the new code would do nothing.
+A new import goes below the imports at the start, unless the patch has other code above it. A new C variable goes to the start of its function. New code always stays below what it needs, like an import or the line that sets a name, and above the code that needs it. If the file sets the same name again before anything could use it, you get an error, because the new code would do nothing.
 
 So to put something in a certain place, write the line next to it in the patch too. It doesn't have to be complete: `config = ...`, `run(...)` and `if a: ...` stand for what the file has there. An import or a `global` that the file has works too. To put something at the start or the end of a function, write it above or below a `...`.
 
@@ -242,7 +301,7 @@ class Button(Widget):
             self.color = colors.get("down")
 ```
 
-- `old` can be statements, an expression, a `name=value` argument, an item of a list or a dict, a decorator, or just a header like `if a:`. With a header, the code under it stays.
+- `old` can be statements, an expression, a `name=value` argument, an item of a list or a dict, a decorator, or just a header like `if a:`. With a header, the code under it stays. For one name of an import, write `remove("from subprocess import PIPE")`.
 - It is compared as code, so quotes, spaces and line breaks don't matter.
 - `...` in `old` stands for any code, and `...` in `new` puts that back. So `replace("if a: ...", "...")` takes the `if` away and keeps what is in it. A `...` can be wherever Python takes an expression or a statement. So it can't stand for the parameters of a function, for imported names, or for the `x` in `for x in y:`.
 - `(...)` is all of a tuple, and `(...,)` is what is in it. So `replace("x = (...,)", "x = (..., 1)")` adds an item.
@@ -305,13 +364,16 @@ cdef class Vector:
 
 - For a file that the library doesn't have yet, write `add_file()` at the top level of the patch. Everything in there is its code then.
 - Files that aren't Python or Cython are ignored in a folder of patches.
+- With `-o`, a file that is in the folder already gets replaced. One that isn't in the library stays, and you get a note about it. So delete the folder first after you have deleted a patch with `add_file()`, or for another version of the library. Do that too if a patch for `setup.py` takes something out of the wheel, because the last build has left it in there.
+- The C code that Cython has made from a file isn't patched, and you get a note if there is any. Most builds make it again, because the patched file is newer. If yours doesn't, delete the `.c` file in `the_lib-1.0`, and in the copy if you have one. If the build can't do without it, run `cython` on the patched `.pyx` after each run of `pypatcher`.
+- The copy of a git submodule has no `.git`. If the build takes the version from git, set `SETUPTOOLS_SCM_PRETEND_VERSION`, or use `--in-place`.
 - If it isn't clear what a patch means, you get an error that says what to write instead. For example, if a function sets `x` twice, a patch with just `x = 5` needs the line next to the one that you mean.
 - If the original is valid Python, the result is too. A Cython file is only read again, not compiled.
 - It reads and writes code for the Python that you run it with. For a library with newer syntax, run it with a newer Python. An older one can't always read the result: `a[(0, *b)]` is written as `a[0, *b]`, and that is new in Python 3.11.
 - A docstring at the top of a patch is about the patch. To change the one of the file, use `replace_text()`.
 - Comments in a patch are ignored, except for settings above its first statement: a `#!` line, and `# cython:` and `# distutils:`. These are merged into those of the file.
 - If the library has its own `replace` or `add`, write `import py_patcher as p` and `p.replace(...)`, `@p.add`.
-- Most patches can't be applied to the same file twice. Start from a fresh copy of the library.
+- Most patches can't be applied to the same file twice. With `--in-place`, start from a fresh copy of the library each time.
 
 ## Tests
 

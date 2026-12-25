@@ -3,6 +3,7 @@
 import pytest
 
 from helpers import check, patched, refused, text
+from py_patcher import patch_source
 
 
 def in_function(code: str, header: str = "def f(self, x):") -> str:
@@ -112,6 +113,11 @@ class TestBelowWhatItChanges:
     )  # fmt: skip
     def test_a_value(self, original, patch, result):
         check(in_function(original), "@modify\n" + in_function(patch), in_function(result))
+
+    @pytest.mark.parametrize("there", ["from a import x, y", "import x", "def x(): ...", "class x: ..."])
+    def test_a_name_that_has_a_value(self, there):
+        """What uses it further down gets the new one."""
+        check(f"{there}\nb = 1\nc(x)", "x = 5", f"{there}\nx = 5\nb = 1\nc(x)")
 
     def test_a_function_in_an_if(self):
         """Above the one that is there, it would have no effect."""
@@ -335,6 +341,356 @@ class TestAboveWhatIsBelowIt:
               "def f():\n    x = 1\n    y = [x]\n    d(y)\n    import a\n    a.b()\n    c()")  # fmt: skip
 
 
+class TestConstants:
+    """If the patch has nothing around a new one."""
+
+    @pytest.mark.parametrize(
+        ("original", "patch", "result"),
+        [
+            # below the imports at the start
+            ("'''Doc.'''\nfrom __future__ import annotations\nimport b\nx = 1\nimport c", "DEBUG = True",
+             "'''Doc.'''\nfrom __future__ import annotations\nimport b\nDEBUG = True\nx = 1\nimport c"),
+            ("import a\nx = 1", "import b\nA, B = 1, a.b\nC: int = -A\nD = E = {'a': [b.C]}\nF: int",
+             "import a\nimport b\nA, B = 1, a.b\nC: int = -A\nD = E = {'a': [b.C]}\nF: int\nx = 1"),
+            # and below an `import *`, which can have the same name
+            ("import a\nx = 1\nfrom b import *\ny = 1", "DEBUG = True",
+             "import a\nx = 1\nfrom b import *\nDEBUG = True\ny = 1"),
+            # it is made of something in the file
+            ("import a\nx = 1\ny = 2\nz = 3", "A = x", "import a\nx = 1\ny = 2\nz = 3\nA = x"),
+            ("import a\na.x = 1\ny = 2", "A = a.x", "import a\na.x = 1\ny = 2\nA = a.x"),
+            ("import a\na.x.insert(0, 1)\ny = 2", "A = a.x[0]", "import a\na.x.insert(0, 1)\ny = 2\nA = a.x[0]"),
+            # or of something that can have another value further down
+            ("import a\ndef f():\n    global x\n    x = {}\nf()\ny = 2", "A = x",
+             "import a\ndef f():\n    global x\n    x = {}\nf()\ny = 2\nA = x"),
+            ("import a\nimport b\nb = b.c\ny = 1", "A = b.d", "import a\nimport b\nb = b.c\ny = 1\nA = b.d"),
+            ("import a\nx = 1\nfrom b.c import d\ny = 2", "from b import e\nA = e",
+             "import a\nx = 1\nfrom b.c import d\nfrom b import e\ny = 2\nA = e"),
+            ("try:\n    import a\nexcept ImportError:\n    a = None\ny = 1", "import a\nA = a.b",
+             "try:\n    import a\nexcept ImportError:\n    a = None\nimport a\ny = 1\nA = a.b"),
+            ("from a import b\nx = 1\ny = 2", "A = b.c", "from a import b\nx = 1\ny = 2\nA = b.c"),
+            # or of something that isn't there to see
+            ("import a\na.b(globals())\ny = 1", "A = c", "import a\na.b(globals())\ny = 1\nA = c"),
+            # a function gives it another value when it is called
+            ("import a\ndef f():\n    global x\n    x = 1\nf()\ny = 2", "x = 3",
+             "import a\ndef f():\n    global x\n    x = 1\nf()\ny = 2\nx = 3"),
+            # it isn't a constant
+            ("import a\nx = 1\ny = 2", "b = a.c()", "import a\nx = 1\ny = 2\nb = a.c()"),
+            ("import a\nx = 1\ny = 2", "if a.b:\n    z = 3", "import a\nx = 1\ny = 2\nif a.b:\n    z = 3"),
+            ("class A:\n    x = 1\n    y = 2", "@merge\nclass A:\n    z = 3",
+             "class A:\n    x = 1\n    y = 2\n    z = 3"),
+            ("import a\nR = {}\nR['b'] = 1\ny = 2", "z = sorted(a.b, key=lambda c: R[c])",
+             "import a\nR = {}\nR['b'] = 1\ny = 2\nz = sorted(a.b, key=lambda c: R[c])"),
+            # there is something around it
+            ("import a\nx = 1\ny = 2", "x = 1\nz = 3", "import a\nx = 1\nz = 3\ny = 2"),
+            ("import a\nx = 1\ny = 2", "...\nz = 3", "import a\nx = 1\ny = 2\nz = 3"),
+            ("import a\nimport b", "z = 3\nimport b", "import a\nz = 3\nimport b"),
+            ("import a\ndef f(): ...\ndef g(): ...", "@modify\ndef f(): ...\nz = 3",
+             "import a\ndef f(): ...\nz = 3\ndef g(): ..."),
+        ],
+    )  # fmt: skip
+    def test_where_they_go(self, original, patch, result):
+        check(original, patch, result)
+
+
+class TestWhatChangesIt:
+    """Code that gives something another value, or changes a part of it, belongs to that."""
+
+    @pytest.mark.parametrize(
+        ("original", "patch", "result"),
+        [
+            # a function that sets it is called
+            ("import a\nx = None\ny = 1", "def f():\n    global x\n    x = 2\nf()",
+             "import a\nx = None\ny = 1\ndef f():\n    global x\n    x = 2\nf()"),
+            ("x = None\ny = 1", "x = None\ndef f():\n    global x\n    x = 2\nf()",
+             "x = None\ndef f():\n    global x\n    x = 2\nf()\ny = 1"),
+            ("import a\ndef f():\n    global x\n    x = 2\nf()\ny = x", "x = None",
+             "import a\ndef f():\n    global x\n    x = 2\nf()\nx = None\ny = x"),
+            # old code needs all of a new table
+            ("import a\ny = T['b']\nz = 1", "T = {}\nT['b'] = 2\nT.update(c=3)\ndel T['c']",
+             "import a\nT = {}\nT['b'] = 2\nT.update(c=3)\ndel T['c']\ny = T['b']\nz = 1"),
+            ("import a\ny = f(T)\nz = 1", "T = []\nfor b in a.c():\n    T.append(b)",
+             "import a\nT = []\nfor b in a.c():\n    T.append(b)\ny = f(T)\nz = 1"),
+            # all of a new chain is above that, too
+            ("import a\nx = 1\nclass A: ...\ny = 1", "x = 1\nclass B(A): ...\ndef f(): return B()\nz = f()",
+             "import a\nx = 1\ndef f(): return B()\nclass A: ...\nclass B(A): ...\nz = f()\ny = 1"),
+        ],
+    )  # fmt: skip
+    def test_where_it_goes(self, original, patch, result):
+        check(original, patch, result)
+
+    def test_the_old_function_in_the_new_one(self):
+        original = "import a\ndef load(): return 1\ny = 1"
+        for code in "return old()", "return a.b(old)":
+            assert refused(original, f"old = load\n@override\ndef load(): {code}") == (
+                "patch.py:1: `old` would be the `load` of this patch, and not the one that is there. To keep that one, "
+                "give it another name with rename() in a `@modify def load():`"
+            )
+        patch = "@modify\ndef load():\n    rename('old')\n@add\ndef load(): return old()"
+        check(original, patch, "import a\ndef old(): return 1\ndef load(): return old()\ny = 1")
+
+
+class TestAboveWhatNeedsIt:
+    """For something that the file uses, and that it has no value for."""
+
+    @pytest.mark.parametrize(
+        ("original", "patch", "result"),
+        [
+            ("import a\nx = 1\nT = (int, long)", "if a.b:\n    long = int",
+             "import a\nx = 1\nif a.b:\n    long = int\nT = (int, long)"),
+            ("import a\nx = 1\ndef f(y=LIMIT): ...", "LIMIT = a.b()",
+             "import a\nx = 1\nLIMIT = a.b()\ndef f(y=LIMIT): ..."),
+            ("import a\nx = 1\nclass B(C):\n    y = D", "D = a.b()\nclass C: ...",
+             "import a\nx = 1\nD = a.b()\nclass C: ...\nclass B(C):\n    y = D"),
+            ("import a\nx = 1\n@b\ndef f(): ...", "def b(f): ...", "import a\nx = 1\ndef b(f): ...\n@b\ndef f(): ..."),
+            # also if the patch has it below something else that is there
+            ("import a\nx = (b,)\ny = 1\ndef f(): ...", "@modify\ndef f(): ...\nb = 1",
+             "import a\nb = 1\nx = (b,)\ny = 1\ndef f(): ..."),
+            # a function needs it when it's called, also through another one
+            ("import a\ndef f(): return g()\ndef g(): return LIMIT\nx = 1\ny = f()", "LIMIT = a.b()",
+             "import a\ndef f(): return g()\ndef g(): return LIMIT\nx = 1\nLIMIT = a.b()\ny = f()"),
+            ("import a\ndef f(b):\n    b.x = LIMIT\n    return b\n@f\ndef g(): ...", "LIMIT = a.b()",
+             "import a\ndef f(b):\n    b.x = LIMIT\n    return b\nLIMIT = a.b()\n@f\ndef g(): ..."),
+            # the patch makes it use that
+            ("def f(): return 1\nx = f()\ndef g(): return 2",
+             "@modify\ndef f():\n    replace('1', 'LIMIT')\n@override\ndef g(): return LIMIT\nLIMIT = 3",
+             "def f(): return LIMIT\nLIMIT = 3\nx = f()\ndef g(): return LIMIT"),
+            ("def f(): return 1\nx = f()\ndef g(): return 2",
+             "@modify\ndef f():\n    replace('1', 'max')\n@override\ndef g(): return 3\nmax = 3",
+             "def f(): return max\nmax = 3\nx = f()\ndef g(): return 3"),
+            # it can do without that, or has its own
+            ("import a\ndef f(): return max\nx = f()\ny = 1", "max = a.b()",
+             "import a\ndef f(): return max\nx = f()\ny = 1\nmax = a.b()"),
+            ("import a\ndef f():\n    LIMIT = 1\n    return LIMIT\nx = f()", "LIMIT = a.b()",
+             "import a\ndef f():\n    LIMIT = 1\n    return LIMIT\nx = f()\nLIMIT = a.b()"),
+            # it needs something itself that comes later
+            ("import a\ndef f(): return LIMIT\nx = f()\nb = a.c()", "LIMIT = b.d",
+             "import a\ndef f(): return LIMIT\nx = f()\nb = a.c()\nLIMIT = b.d"),
+            # the patch has it below the call
+            ("import a\ndef f(): return LIMIT\nx = f()\ny = 1", "x = f()\nLIMIT = 3",
+             "import a\ndef f(): return LIMIT\nx = f()\nLIMIT = 3\ny = 1"),
+            ("import a\ndef f(): return LIMIT\nx = f()\ny = 1", "...\nLIMIT = 3",
+             "import a\ndef f(): return LIMIT\nx = f()\ny = 1\nLIMIT = 3"),
+        ],
+    )  # fmt: skip
+    def test_a_name(self, original, patch, result):
+        check(original, patch, result)
+
+    @pytest.mark.parametrize(
+        ("code", "calls"),
+        [
+            ("def f(self): LIMIT", "x = A()\nx.f()"),
+            ("def f(self): LIMIT", "A(1).f()"),
+            ("@classmethod\ndef f(cls): LIMIT", "A.f()"),
+            ("def __init__(self): LIMIT", "x = [A()]"),
+            # through another one
+            ("def __init__(me): me.f()\ndef f(self): LIMIT", "A()"),
+            ("def f(self): LIMIT", "def g(): b.f()\nb = A()\ng()"),
+            # from another class
+            ("def f(self): LIMIT", "class B(A): ...\nx = B()\nx.f()"),
+            ("def __init__(self): LIMIT", "class B(A): ...\nx = B()"),
+            ("def f(self): LIMIT", "class B(A):\n    def f(self): super().f()\nB().f()"),
+            ("def __init__(self): self.f()\ndef f(self): ...", "class B(A):\n    def f(self): LIMIT\nB()"),
+            # by what makes a class
+            ("def __init_subclass__(cls): LIMIT", "class B(A): ..."),
+            ("def __set_name__(self, b, c): LIMIT", "class B: x = A()"),
+            ("def __new__(*b): LIMIT", "class B(metaclass=A): ..."),
+        ],
+    )
+    def test_a_method_that_is_called(self, code, calls):
+        *above, last = calls.split("\n")
+        original = "\n".join(["import a", in_function(code, "class A:"), *above])
+        check(f"{original}\n{last}", "LIMIT = a.b()", f"{original}\nLIMIT = a.b()\n{last}")
+
+    @pytest.mark.parametrize(
+        ("code", "calls"),
+        [
+            ("def f(self): LIMIT", "x = A()\nx.g()"),
+            ("def f(self): LIMIT", "class B(A):\n    def f(self): ...\nB().f()"),
+            ("def __init__(self): self.f()\ndef f(self): ...", "class B(A):\n    def f(self): LIMIT\nA()"),
+            ("def __init__(self, LIMIT): LIMIT", "A(1)"),
+            ("def f(self): LIMIT", "x = A()\ndef g(x): x.f()\ng(1)"),
+        ],
+    )
+    def test_a_method_that_is_not_called(self, code, calls):
+        original = f"import a\n{in_function(code, 'class A:')}\n{calls}"
+        check(original, "LIMIT = a.b()", f"{original}\nLIMIT = a.b()")
+
+    def test_an_enum_makes_its_items(self):
+        original = "from enum import Enum\nx = 1\nclass A(Enum):\n    B = 1\n    def __init__(self, b): LIMIT"
+        check(original, "LIMIT = f()", original.replace("class A", "LIMIT = f()\nclass A"))
+
+    @pytest.mark.parametrize(
+        ("original", "patch", "result"),
+        [
+            ("import a\ndef f(x): ...\ndef g(x): ...",
+             "T = a.b()\n@modify\ndef g(x: T): ...\n@modify\ndef f(x: T): ...",
+             "import a\nT = a.b()\ndef f(x: T): ...\ndef g(x: T): ..."),
+            ("import a\ndef f(x): ...", "@modify\ndef f(x: B): ...\nclass B: ...",
+             "import a\nclass B: ...\ndef f(x: B): ..."),
+            ("import a\nclass B:\n    x: int", "@merge\nclass B:\n    y: list[C]\n@a.b\nclass C:\n    z: int",
+             "import a\n@a.b\nclass C:\n    z: int\nclass B:\n    x: int\n    y: list[C]"),
+        ],
+    )  # fmt: skip
+    def test_a_type(self, original, patch, result):
+        """It depends on the version of Python if a type needs a value."""
+        check(original, patch, result)
+
+    def test_a_stub(self):
+        """The order says nothing in a ``.pyi``."""
+        original, patch = "class A:\n    x: B\n\ndef f() -> int:\n    ...\n", "class B:\n    y: int\n"
+        new = "class B:\n    y: int\n"
+        assert patch_source(original, patch, original_name="a.pyi") == f"{original}\n{new}"
+        assert patch_source(original, patch, original_name="a.py") == f"{new}\n{original}"
+
+    @pytest.mark.parametrize(
+        ("original", "patch", "result"),
+        [
+            ("import a\nx = 1\ndel x\ny = 2", "z = x", "import a\nx = 1\nz = x\ndel x\ny = 2"),
+            ("import a\nx = a.b()\ndel x.c, a\ny = 2", "z = x.c", "import a\nx = a.b()\nz = x.c\ndel x.c, a\ny = 2"),
+            ("import a\nx = 1\ndel x\nx = 2\ny = 2", "y = 2\nz = x", "import a\nx = 1\ndel x\nx = 2\ny = 2\nz = x"),
+        ],
+    )  # fmt: skip
+    def test_above_what_takes_it_away(self, original, patch, result):
+        check(original, patch, result)
+
+    @pytest.mark.parametrize(
+        ("original", "patch", "message"),
+        [
+            ("import a\nb = (int, long)", "b = ...\nlong = int",
+             "2: `b = (int, long)` in line 2 needs `long = int`, so that can't be below it. Write it above that line"),
+            ("from a import long\nb = (int, long)", "remove('from a import long')\nb = ...\nlong = int",
+             "3: `b = (int, long)` in line 2 needs `long = int`, so that can't be below it. Write it above that line"),
+            ("a = (b, 1)\nc = 1\nd()", "b = c + 1",
+             "1: `b = c + 1` can't be above `a = (b, 1)` in line 1, because it has to be below `c = 1` in line 2"),
+        ],
+    )  # fmt: skip
+    def test_when_it_is_not_possible(self, original, patch, message):
+        assert f"patch.py:{message}" in refused(original, patch)
+
+    def test_a_name_that_an_exec_can_set(self):
+        """Like in a `setup.py`."""
+        original = "import a\nexec(open('version.py').read())\nx = 1\nsetup(__version__)"
+        check(original, "__version__ = '2'", original.replace("x =", "__version__ = '2'\nx ="))
+        check(original, "import a\nNAME = __version__", original.replace("x =", "NAME = __version__\nx ="))
+        check(original, "x = 1\n__version__ = '2'", original.replace("x = 1", "x = 1\n__version__ = '2'"))
+
+    def test_a_name_that_an_import_can_set(self):
+        original = "import a\nfrom b import *\nx = (sep, 1)\ny = 2"
+        check(original, "sep = 3", original.replace("x =", "sep = 3\nx ="))
+        check(original, "y = 2\nsep = 3", f"{original}\nsep = 3")
+        message = "patch.py:1: `sep` is used in line 3, so it isn't clear where this goes. Write the line right above"
+        assert message in refused(original.replace("from b import *", "globals().update(a.b)"), "sep = a.c()")
+        for new in "sep = a.c()", "def sep(): ...":
+            assert f"{message} or below it in the patch too" in refused(original, new)
+        assert message in refused(f"{original}\nfrom c import *", "sep = 3")
+        # only a function uses it, or nothing does
+        original = "import a\ndef f(): return sep\nfrom b import *\nx = 1"
+        check(original, "@modify\ndef f(): ...\nsep = 3", original.replace("x =", "sep = 3\nx ="))
+        check(original, "@modify\ndef f(): ...\nend = 3", original.replace("from", "end = 3\nfrom"))
+        # the patch has it above the import, so that is where the value is from if it has one
+        check(original, "sep = 3\nfrom b import *", original.replace("from", "sep = 3\nfrom"))
+        check(original, "import a\nsep = 3\nfrom b import *", original.replace("def", "sep = 3\ndef"))
+
+    @pytest.mark.parametrize("read", ["[b for b in globals() if b]", "sorted(globals())", "{**globals()}"])
+    def test_a_globals_that_is_only_read(self, read):
+        """It gives nothing a value."""
+        original = f"import a\n__all__ = {read}\nx = (sep, 1)\ny = 2"
+        check(original, "sep = a.c()", original.replace("x =", "sep = a.c()\nx ="))
+
+    def test_the_methods_of_something_else(self):
+        """What new code calls says nothing about its place, if that isn't a function of the file."""
+        old = "for y in (1, 2):\n    x.append(y.a())"
+        new = "for y in (3, 4):\n    x.append(y.a())"
+        check(f"x = []\n{old}", f"x = []\n{new}", f"x = []\n{new}\n{old}")
+
+
+class TestNamesOfAFunction:
+    """If any code of a function sets a name, all of the function has its own one."""
+
+    @pytest.mark.parametrize(
+        ("original", "patch", "name", "line"),
+        [
+            ("a = [LIMIT]\nb = 1", "b = ...\nLIMIT = 6", "LIMIT", 4),
+            ("a = [LIMIT]\nb = 1", "b = ...\nif a:\n    LIMIT = 6", "LIMIT", 5),
+            ("b = a and LIMIT\nif a:\n    b = 1", "if a:\n    LIMIT = 6\n    b = 1", "LIMIT", 4),
+            ("a = len(x)\nb = 1", "b = ...\nlen = 5", "len", 4),
+            ("a = os.sep\nb = 1", "b = ...\nimport os", "os", 4),
+            ("a = LIMIT\nb = 1", "replace('b = 1', 'LIMIT = 1')", "LIMIT", 2),
+            ("a = f(x - 1)\nb = 1", "b = ...\nf = 6", "f", 4),
+            # it can be without a value below that
+            ("return LIMIT", "for LIMIT in x:\n    a()\n...", "LIMIT", 3),
+            ("return LIMIT", "try:\n    from a import LIMIT\nexcept ImportError:\n    pass\n...", "LIMIT", 4),
+            ("return LIMIT", "try:\n    a()\nexcept OSError as LIMIT:\n    b()\n...", "LIMIT", 3),
+            ("return LIMIT", "while x:\n    LIMIT = 6\n    break\n...", "LIMIT", 4),
+            # through a function that is used above it
+            ("def g(): return LIMIT\na = g()\nb = 1", "b = ...\nLIMIT = 6", "LIMIT", 4),
+            ("a = sorted(x, key=lambda b: b[KEY])\nb = 1", "b = ...\nKEY = 6", "KEY", 4),
+            ("g = lambda: LIMIT\na = g()\nb = 1", "b = ...\nLIMIT = 6", "LIMIT", 4),
+        ],
+    )
+    def test_one_from_outside(self, original, patch, name, line):
+        original, patch = in_function(original, "def f(x):"), "@modify\n" + in_function(patch, "def f(x):")
+        assert refused(original, patch) == (
+            f"patch.py:{line}: with this patch, `{name}` is a name of `f` itself, and line 2 uses it where it can be "
+            f"without a value. Write it above that, use another name, or add `global {name}`"
+        )
+
+    @pytest.mark.parametrize(
+        ("original", "patch", "result"),
+        [
+            ("a = 1\nreturn LIMIT", "a = ...\nLIMIT = 6", "a = 1\nLIMIT = 6\nreturn LIMIT"),
+            ("a = 1\nreturn LIMIT", "if x:\n    LIMIT = 6\nelse:\n    LIMIT = 7\na = 1",
+             "if x:\n    LIMIT = 6\nelse:\n    LIMIT = 7\na = 1\nreturn LIMIT"),
+            ("a = LIMIT\nb = 1", "global LIMIT\nb = ...\nLIMIT = 6", "global LIMIT\na = LIMIT\nb = 1\nLIMIT = 6"),
+            ("a = LIMIT\nb = 1", "b = ...\nc = [LIMIT for LIMIT in x]", "a = LIMIT\nb = 1\nc = [LIMIT for LIMIT in x]"),
+            ("def g(): return LIMIT\nb = 1\nreturn g()", "b = ...\nLIMIT = 6",
+             "def g(): return LIMIT\nb = 1\nLIMIT = 6\nreturn g()"),
+            # it was its own before
+            ("if x:\n    a = 1\nb = a\nc = 1", "c = ...\na = 2", "if x:\n    a = 1\nb = a\nc = 1\na = 2"),
+            # it has a value whichever way the code goes
+            ("return LIMIT", "for LIMIT in (1, 2):\n    a()\n...", "for LIMIT in (1, 2):\n    a()\nreturn LIMIT"),
+            ("return LIMIT", "for LIMIT in x:\n    break\nelse:\n    return 1\n...",
+             "for LIMIT in x:\n    break\nelse:\n    return 1\nreturn LIMIT"),
+            ("return LIMIT", "while True:\n    try:\n        LIMIT = 6\n        break\n    except a:\n        b()\n...",
+             "while True:\n    try:\n        LIMIT = 6\n        break\n    except a:\n        b()\nreturn LIMIT"),
+            ("return LIMIT", "try:\n    from a import LIMIT\nexcept ImportError:\n    from b import LIMIT\n...",
+             "try:\n    from a import LIMIT\nexcept ImportError:\n    from b import LIMIT\nreturn LIMIT"),
+            # the function in it has the one of the file
+            ("def g():\n    global LIMIT\n    return LIMIT\na = g()\nb = 1", "b = ...\nLIMIT = 6",
+             "def g():\n    global LIMIT\n    return LIMIT\na = g()\nb = 1\nLIMIT = 6"),
+        ],
+    )  # fmt: skip
+    def test_what_is_fine(self, original, patch, result):
+        original, patch, result = (in_function(code, "def f(x):") for code in (original, patch, result))
+        check(original, f"@modify\n{patch}", result)
+
+    def test_one_from_the_function_around_it(self):
+        original = "def f(x):\n    a = 1\n    def g():\n        b = a\n    return g"
+        patch = "@modify\ndef f(x):\n    @modify\n    def g():\n        b = ...\n        a = 2"
+        message = refused(original, patch)
+        assert "patch.py:6: with this patch, `a` is a name of `g` itself, and line 4 uses it" in message
+        assert message.endswith("use another name, or add `nonlocal a`")
+        result = original.replace("b = a", "nonlocal a\n        b = a\n        a = 2")
+        check(original, patch.replace("b = ...", "nonlocal a\n        b = ..."), result)
+
+    def test_a_method_can_have_the_name_of_what_it_calls(self):
+        original = "from copy import copy\nclass A:\n    def copy(self):\n        return copy(self)"
+        patch = "@merge\nclass A:\n    @modify\n    def copy(self):\n        for copy in self.a: copy.b()\n"
+        message = refused(original, f"{patch}        ...")
+        assert "with this patch, `copy` is a name of `copy` itself, and line 4 uses it" in message
+
+    def test_a_removed_global(self):
+        message = refused("a = 1\ndef f():\n    global a\n    a += 1", "@modify\ndef f():\n    remove('global a')")
+        assert "with this patch, `a` is a name of `f` itself, and line 4 uses it" in message
+
+    def test_a_new_header(self):
+        original = "def f(x):\n    a = LIMIT\n    return a"
+        check(original, "@modify\ndef f(x, LIMIT=1): ...", original.replace("x)", "x, LIMIT=1)"))
+        check(original, "@modify\ndef f(x):\n    rename('LIMIT')", original.replace("f(x)", "LIMIT(x)"))
+        said = refused(original, "@modify\nasync def f(x):\n    a = ...\n    LIMIT = 1")
+        assert "patch.py:4: with this patch, `LIMIT` is a name of `f` itself, and line 2 uses it" in said
+
+
 class TestNamesFromMoreThanOneModule:
     """The patch says which one counts by its order, like Python."""
 
@@ -446,10 +802,10 @@ class TestInVain:
         assert "patch.py:4: `x` is set again by `x = 1` in line 6" in refused(original.replace("b(x)", "b()"), patch)
 
     def test_more_than_one_name(self):
-        original = "def f():\n    a = 1\n    x = 3\n    y = 4"
+        original = "def f(y):\n    a = 1\n    x = 3\n    y = 4"
         patch = "@modify\ndef f():\n    if b:\n        x, y = 1, 2\n    a = 1"
         assert "patch.py:4: `x, y` is set again by `y = 4` in line 4" in refused(original, patch)
-        result = "def f():\n    if b:\n        x, y = 1, 2\n    a = 1\n    x = 3\n    "
+        result = "def f(y):\n    if b:\n        x, y = 1, 2\n    a = 1\n    x = 3\n    "
         check(original.replace("y = 4", "return y"), patch, f"{result}return y")
         patch = "@modify\ndef f():\n    if b:\n        from c import x, y\n    a = 1"
         said = "patch.py:4: `x` is set again by `x = 3` in line 3"
@@ -522,12 +878,64 @@ class TestImports:
              "import a\nX = a.b\na.path.insert(0, 'x')\nfrom b import c, d"),
             # there are no imports above the code that needs it
             ("__version__ = '1'\nimport a", "import b\n__version__ = b.c", "import b\n__version__ = b.c\nimport a"),
+            # a new `import *` can have the names that new code uses
+            ("import a\nimport b\nclass C: ...\nx = 1", "import a\nfrom d import *\nclass E(F): ...",
+             "import a\nfrom d import *\nclass E(F): ...\nimport b\nclass C: ...\nx = 1"),
+            # a `try` that only looks if there is a name
+            ("import a\nx = 1\ntry:\n    long\nexcept NameError:\n    long = int\ny = 1", "x = 1\nz = (long, 1)",
+             "import a\nx = 1\ntry:\n    long\nexcept NameError:\n    long = int\nz = (long, 1)\ny = 1"),
             # another name for the same thing is no value for it
             ("x = None\nif a:\n    from b import c as d", "from e import c\nx = c(1)",
              "from e import c\nx = c(1)\nif a:\n    from b import c as d"),
         ],
     )  # fmt: skip
     def test_above_what_needs_it(self, original, patch, result):
+        check(original, patch, result)
+
+
+class TestWhatIsGone:
+    """Old code can still need it."""
+
+    @pytest.mark.parametrize(
+        ("original", "patch", "message"),
+        [
+            ("import a\nx = a.b", "remove('import a')",
+             "1: `x = a.b` in line 2 needs `a`, and nothing above it sets that any more"),
+            ("from a import b, c\nx = [b]", "remove('from a import b')",
+             "1: `x = [b]` in line 2 needs `b`, and nothing above it sets that any more"),
+            ("def f():\n    import a\n    return a.b", "@modify\ndef f():\n    remove('import a')",
+             "2: line 3 uses `a`, but with this patch nothing in `f` sets that any more"),
+            ("def f(a, b=1):\n    return a + b", "@modify\ndef f(a): ...",
+             "2: line 2 uses `b`, but with this patch `f` has no such parameter. Write the new header, all of it"),
+            ("class A:\n    def f(self, a):\n        return self.b", "@merge\nclass A:\n    @modify\n    def f(a): ...",
+             "4: line 3 uses `self`, but with this patch `f` has no such parameter"),
+        ],
+    )  # fmt: skip
+    def test_refused(self, original, patch, message):
+        assert f"patch.py:{message}" in refused(original, patch)
+
+    @pytest.mark.parametrize(
+        ("original", "patch", "result"),
+        [
+            # it's from somewhere else now, or that can be
+            ("import a\nx = a.b", "remove('import a')\nfrom c import a", "from c import a\nx = a.b"),
+            ("import a\nfrom c import *\nx = a.b", "remove('import a')", "from c import *\nx = a.b"),
+            ("def f():\n    import a\n    return a.b", "import a\n@modify\ndef f():\n    remove('import a')",
+             "import a\ndef f():\n    return a.b"),
+            ("def f():\n    from a import id\n    return id(1)", "@modify\ndef f():\n    remove('from a import id')",
+             "def f():\n    return id(1)"),
+            ("def f(self, a):\n    return a.b", "@modify\ndef f(self):\n    a = self.a\n    ...",
+             "def f(self):\n    a = self.a\n    return a.b"),
+            # it isn't always needed
+            ("import a\nif b:\n    x = a.b", "remove('import a')", "if b:\n    x = a.b"),
+            ("import a\ndef f(): return a.b", "remove('import a')", "def f(): return a.b"),
+            # nothing uses it, or only what the patch replaces
+            ("def f(a, b=1):\n    return a", "@modify\ndef f(a): ...", "def f(a):\n    return a"),
+            ("def f(a, b=1):\n    c(b)\n    return a", "@modify\ndef f(a):\n    replace('b', '1')",
+             "def f(a):\n    c(1)\n    return a"),
+        ],
+    )  # fmt: skip
+    def test_what_is_fine(self, original, patch, result):
         check(original, patch, result)
 
 

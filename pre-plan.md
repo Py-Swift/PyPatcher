@@ -36,12 +36,15 @@ CySwiftAST isn't used because it keeps a `def` as raw text when it has C types o
 | `_steps.py` | remembers that for all statements of a block |
 | `_places.py`, `_arms.py` | where new code goes, and new branches like an `elif` |
 | `_undone.py` | whether the file sets again what the patch has just set |
+| `_own.py` | whether a function can still use its parameters, and its names from outside |
 | `_statements.py`, `_effects.py` | what a statement defines, sets and uses |
+| `_calls.py` | what functions use when they are called |
 | `_edits.py` | `replace()`, `remove()`, `insert_line()`, … |
 | `_reading.py`, `_match.py` | read the code in an edit, and find it in the tree, with `...` for anything |
 | `_python.py`, `_cython.py` | read and write the two languages |
 | `_translation.py`, `_tokens.py`, `_literals.py` | turn Cython into Python of the same shape |
 | `_files.py`, `__main__.py` | folders and the command line |
+| `_writing.py` | writes all files or none, and copies the rest of the library with `-o` |
 | `_markers.py` | the names that a patch file imports |
 | `_tree.py`, `_errors.py` | what the others share |
 
@@ -51,9 +54,12 @@ A patch that does the wrong thing without a word ends up in a wheel. So where a 
 
 - A line that the file has more than once is matched by its order, like in a `diff`. If that doesn't tell, it stops. The same goes for a line that the file only has inside another block.
 - If the patch has two statements in another order than the file, it stops, unless the order doesn't matter. That is so for what is found by its name, like a function, and for values that don't use each other.
-- `x = clean(x)` can go in the place of `x = load()` or below it. It goes below if that is the only value of `x`. If the file has a step like that already, it stops.
-- New code is put in when everything else is done, because then it is known what sets and uses each name. If it can't be both where the patch has it and below what it needs, it stops. The same goes for code that would never run, and for a value that is set again before anything uses it.
+- `x = clean(x)` can go in the place of `x = load()` or below it. It goes below if that is the only value of `x`. If the file has another step like that already, it stops. A `x = clean(x, 1)` is a new version of `x = clean(x)`, if there is just one of these.
+- A new constant only goes to the top of the file if it has the same value there as at the end. So it can't have a call in it, or a name that the file gives more than one value.
+- New code is put in when everything else is done, because then it is known what sets and uses each name. If it can't be where the patch has it, below what it needs and above what needs it, it stops. The same goes for code that would never run, and for a value that is set again before anything uses it.
+- If any code of a function sets a name, Python gives all of the function its own one. So it stops if a patch does that with a name from outside, and the function uses it above that. It also stops if the patch takes away a parameter or an import that old code still needs.
 - An edit has to find its code exactly as often as it says. All kinds of code count together, like an argument `a=1` and a statement `a = 1`.
+- With `-o`, a folder that was used before can have results of a build in it. If something in there has changed, all files get a new time, so that the next build doesn't use the old results.
 
 ## How it is tested
 

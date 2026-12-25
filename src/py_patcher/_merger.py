@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import copy
+import re
 from collections.abc import Collection, Iterator, Sequence
 from itertools import pairwise, permutations
 from typing import Any, NamedTuple
@@ -547,9 +548,24 @@ class Merger:
         for field in ("body", "orelse", "finalbody"):
             if new := getattr(node, field, None):
                 block = getattr(old, field)
+                before = block[0] if block and is_text(block[0]) else None
                 if is_text(new[0]) and self.original.language.has_text(old):
                     self._set_text(new[0], block)
                 self._inside(new, block, known if field == "body" else known.union(tried))
+                if before and before not in block:
+                    self._check_c_code(before, block, old)
+
+    def _check_c_code(self, before: Any, block: list[Any], old: Any) -> None:
+        """Raise an error if the C code of a block had something that the block still declares, and doesn't have it now.
+
+        Then the patch means one more block, and not another version of this one.
+        """
+        was, now = ({*re.findall(r"\w+", self.original.language.unparse(text))} for text in (before, block[0]))
+        if lost := sorted((was - now).intersection(*[set().union(*map(bound_by, block))])):
+            raise PatchError(
+                f"the C code of `{self.original.language.header(old)}` in {in_lines([old.lineno])} has `{lost[0]}` in "
+                "it, and the one in the patch hasn't. Write that too, or use insert_after() to have one more block"
+            )
 
     def _merge_arms(self, patch: list[Any], arms: list[Any], known: Collection[str]) -> None:
         """Merge the branches of an ``if``, or the ``except`` or ``case`` blocks."""
