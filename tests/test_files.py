@@ -348,6 +348,8 @@ def test_new_files(source, tmp_path):
         ("add_file('x')", "patch.py:1: add_file() has no arguments"),
         ("add_file()\n@add\ndef f(): ...", "patch.py:2: `add` can't be in a new file"),
         ("add_file()\ndef f():\n    add_file()", "patch.py:3: `add_file` can't be in a new file"),
+        ("add_file()\ndef f():\n    remove_file()", "patch.py:3: `remove_file` can't be in a new file"),
+        ("remove_file()", "patch.py: there is no a.py, so remove_file() can't remove it"),
         ("x = 1", "patch.py: there is no a.py to patch. For a new file, write add_file() at the top level of the"),
         ("if a:\n    add_file()", "patch.py: there is no a.py to patch. For a new file, write add_file() at the top"),
         ("from py_patcher import add\nadd_file()", "patch.py:2: `add_file` is in py_patcher, but the patch doesn't"),
@@ -391,6 +393,116 @@ def test_add_file_is_for_the_whole_file():
         "patch.py:2: add_file() is for the whole file, so it can't be in a function, class or block"
     )
     assert "a.py is there already" in refused("", "add_file()")
+
+
+REMOVE = "from py_patcher import *\n\nremove_file()\n"
+
+
+def test_removed_files(source, patches):
+    """A `.pyx` can take over for a `.py`."""
+    write(patches, {"the_lib/abc.py": REMOVE, "the_lib/abc.pyx": "add_file()\n\ndef f():\n    return 2\n"})
+    (source / "the_lib/link.py").symlink_to("untouched.py")
+    write(patches, {"the_lib/link.py": '"""Why it has to go."""\nimport py_patcher as p\n\np.remove_file()  # now\n'})
+    result = files(source) | RESULT | {"the_lib/abc.pyx": b"def f():\n    return 2\n"}
+    del result["the_lib/abc.py"], result["the_lib/link.py"]
+    changed = sorted({*RESULT, "the_lib/abc.pyx", "the_lib/link.py"})
+    assert patch_folder(patches, source, source) == [Path(name) for name in changed]
+    assert files(source) == result
+    assert not os.path.lexists(source / "the_lib/link.py")
+    with pytest.raises(PatchError) as error:
+        patch_folder(patches, source, source)
+    gone = f"{patches}/the_lib/abc.py: there is no {source}/the_lib/abc.py, so remove_file() can't remove it"
+    assert gone in str(error.value).splitlines()
+    assert files(source) == result
+
+
+def test_removed_files_in_a_copy(source, patches, tmp_path):
+    """It doesn't get them. One that has them from before the patch loses them."""
+    (source / "the_lib/link.py").symlink_to("untouched.py")
+    (source / "old_name").symlink_to("the_lib")
+    patch_folder(patches, source, tmp_path / "old")
+    assert files(tmp_path / "old").keys() == files(source).keys()
+    write(patches, {"the_lib/link.py": REMOVE, "old_name/abc.py": REMOVE, "the_lib/abc.pyx": "add_file()\n"})
+    (patches / "the_lib/abc.py").unlink()
+    before = files(source)
+    names = {"abc.py", "link.py"}
+    result = {name: code for name, code in before.items() if Path(name).name not in names}
+    result |= RESULT | {"the_lib/abc.pyx": b""}
+    del result["the_lib/abc.py"]
+    for out in tmp_path / "old", tmp_path / "old", tmp_path / "new":
+        patch_folder(patches, source, out)
+        assert files(out) == result
+        assert not os.path.lexists(out / "the_lib/link.py")
+    assert files(source) == before
+
+
+def test_the_time_after_a_file_is_removed(source, patches, tmp_path):
+    """The copy that had it can have results from it, so a build has to work on all files again."""
+    out = tmp_path / "out"
+
+    def is_new() -> bool:
+        time.sleep(0.02)
+        began = time.time()
+        patch_folder(patches, source, out)
+        return (out / "the_lib/__init__.py").stat().st_mtime >= began
+
+    assert not is_new()
+    write(patches, {"the_lib/untouched.py": REMOVE})
+    assert [is_new(), is_new()] == [True, False]
+    assert not (out / "the_lib/untouched.py").exists()
+
+
+def test_remove_file_is_all_that_the_patch_says():
+    assert patch_source("x = 1\n", '"""Why."""\n\nfrom py_patcher import *\n\nremove_file()\n') is None
+    assert patch_source("cdef int x = 1\n", "remove_file()", cython=True) is None
+    assert "can't be read as Python" in refused("print 'Python 2'\n", "x = 1")
+    assert patch_source("print 'Python 2'\n", "remove_file()") is None
+
+
+@pytest.mark.parametrize(
+    ("patch", "message"),
+    [
+        ("remove_file('x')", "patch.py:1: remove_file() has no arguments"),
+        ("remove_file()\nx = 1", "patch.py:2: remove_file() deletes the whole file, so the patch can't have other"),
+        ("import os\nremove_file()", "patch.py:1: remove_file() deletes the whole file, so the patch can't have"),
+        ("add_file()\nremove_file()", "patch.py:1: remove_file() deletes the whole file, so the patch can't have"),
+        ("if a:\n    remove_file()", "patch.py:2: remove_file() is for the whole file, so it can't be in a function"),
+        ("from py_patcher import add\nremove_file()", "patch.py:2: `remove_file` is in py_patcher, but the patch"),
+        ("@remove_file\ndef f(): ...", "patch.py:2: remove_file() can't be a decorator"),
+    ],
+)
+def test_removed_files_refused(patch, message):
+    assert refused("if a: ...\ndef f(): ...", patch).startswith(message)
+
+
+def test_a_removed_file_and_a_patch_that_does_not_fit(source, patches):
+    write(patches, {"the_lib/abc.py": REMOVE, "the_lib/untouched.py": "@remove\ndef g(): ...\n"})
+    before = files(source)
+    with pytest.raises(PatchError, match="there is no `g` in the file"):
+        patch_folder(patches, source, source)
+    assert files(source) == before
+
+
+def test_a_folder_where_a_removed_file_is(source, patches, tmp_path):
+    write(patches, {"the_lib/untouched.py": REMOVE})
+    out = write(tmp_path / "out", {"the_lib/untouched.py/a.txt": "a"})
+    with pytest.raises(PatchError) as error:
+        patch_folder(patches, source, out)
+    assert str(error.value) == f"{out}/the_lib/untouched.py: can't be removed, because it's a folder"
+    assert files(out) == {"the_lib/untouched.py/a.txt": b"a"}
+
+
+@pytest.mark.skipif(os.name == "nt" or os.geteuid() == 0, reason="permissions are different there")
+def test_no_permission_to_remove(source, patches, capsys):
+    """Then the other files aren't patched either."""
+    write(source, {"old/gone.py": "x = 1\n"})
+    write(patches, {"old/gone.py": REMOVE})
+    before = files(source)
+    (source / "old").chmod(0o555)
+    assert main([str(patches), str(source), "--in-place"]) == 1
+    (source / "old").chmod(0o755)
+    assert capsys.readouterr().err == f"{source}/old/gone.py: can't be removed: Permission denied\n"
+    assert files(source) == before
 
 
 def test_other_links_to_the_file_are_left_alone(source, patches, tmp_path):
@@ -482,10 +594,11 @@ def test_a_file_in_links_in_links(source, patches, tmp_path):
     assert files(tmp_path / "elsewhere") == {"a.py": b"x = 1\n"}
 
 
+@pytest.mark.parametrize("patch", ["x = 1\n", "remove_file()\n"])
 @pytest.mark.parametrize("target", ["source", "out"])
-def test_two_patches_for_a_file(source, patches, tmp_path, target):
+def test_two_patches_for_a_file(source, patches, tmp_path, target, patch):
     (source / "new_name").symlink_to("the_lib")
-    write(patches, {"new_name/abc.py": "x = 1\n"})
+    write(patches, {"new_name/abc.py": patch})
     before = files(source)
     with pytest.raises(PatchError) as error:
         patch_folder(patches, source, tmp_path / target)
@@ -608,6 +721,18 @@ def test_command_line(source, patches, tmp_path, capsys):
     assert not (tmp_path / "new").exists()
     with pytest.raises(SystemExit):
         main([str(patches), str(source)])
+
+
+def test_command_line_with_removed_files(source, patches, tmp_path, capsys):
+    write(patches, {"the_lib/abc.py": REMOVE, "the_lib/abc.pyx": "add_file()\n"})
+    assert main([str(patches), str(source), "-o", str(tmp_path / "out")]) == 0
+    written = sorted({*RESULT, "the_lib/abc.pyx"} - {"the_lib/abc.py"})
+    done = ["removed the_lib/abc.py", *(f"patched {name}" for name in written)]
+    assert capsys.readouterr().out.splitlines() == [*done, f"copied all other files of {source} to {tmp_path}/out"]
+    only = write(tmp_path / "only", {"the_lib/untouched.py": REMOVE})
+    assert main([str(only), str(source), "--in-place"]) == 0
+    assert capsys.readouterr().out == "removed the_lib/untouched.py\n"
+    assert not (source / "the_lib/untouched.py").exists()
 
 
 def test_c_code_from_before(source, patches, tmp_path, capsys):

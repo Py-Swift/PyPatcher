@@ -32,11 +32,15 @@ class PatchFile:
         self.language = language
         self.lines = split_lines(text)
         self.tree = language.read_file(text, name, strict=True)
-        self.lines_taken: set[int] = set()  #: those with an import of py_patcher or an ``add_file()``
+        self.lines_taken: set[int] = set()  #: those with an import of py_patcher, ``add_file()`` or ``remove_file()``
         self.markers: dict[str, str] = {}  #: the names of py_patcher, by how they are written in the patch
         self._modules: set[str] = set()  #: the names that py_patcher itself has in the patch
         self._take_markers()
-        self.is_new_file = self._take_add_file()
+        self.is_removed = self._take_call("remove_file")  #: whether the file has to go
+        if self.is_removed and (code := [node for node in self.tree.body if not is_text(node)]):
+            message = "remove_file() deletes the whole file, so the patch can't have other code"
+            raise PatchError(message, self.name, code[0].lineno)
+        self.is_new_file = self._take_call("add_file")
         if after_docstring(self.tree.body) and not self.is_new_file:  # it's about the patch
             self.lines_taken |= _lines_of(self.tree.body[0])
 
@@ -145,12 +149,12 @@ class PatchFile:
         message = f"`{name}` is in {PACKAGE}, but the patch doesn't import it from there"
         return PatchError(message, self.name, node.lineno)
 
-    def _take_add_file(self) -> bool:
-        """Take the ``add_file()`` out of the patch. Returns whether there is one."""
-        calls: list[Any] = [node for node in self.tree.body if self.edit_of(node) == "add_file"]
+    def _take_call(self, name: str) -> bool:
+        """Take the ``add_file()`` or ``remove_file()`` out of the patch. Returns whether there is one."""
+        calls: list[Any] = [node for node in self.tree.body if self.edit_of(node) == name]
         for node in calls:
             if node.value.args or node.value.keywords:
-                raise PatchError("add_file() has no arguments", self.name, node.lineno)
+                raise PatchError(f"{name}() has no arguments", self.name, node.lineno)
         self._take(calls)
         return bool(calls)
 
@@ -158,7 +162,7 @@ class PatchFile:
     def is_empty(self) -> bool:
         """Whether the patch says nothing about the file."""
         says_nothing = all(is_text(node) or isinstance(node, ast.Pass) or hole(node) for node in self.tree.body)
-        return says_nothing and not self.is_new_file
+        return says_nothing and not (self.is_new_file or self.is_removed)
 
     # MARK: - What a part of the patch is
 

@@ -9,7 +9,7 @@ import shutil
 import stat
 import tempfile
 import time
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from functools import partial
 from pathlib import Path, PurePath
 
@@ -36,13 +36,16 @@ class Copy:
         self.is_in_place = is_same(source, out)
         self.began = time.time_ns()
 
-    def files(self, patched: Mapping[Path, str]) -> dict[Path, Writer | None]:
+    def files(self, patched: Mapping[Path, str], removed: Collection[Path] = ()) -> dict[Path, Writer | None]:
         """What to write, None for a folder. ``patched`` is the code of the files that get other code, by their places.
+
+        ``removed`` are the places of the files that the copy doesn't get.
 
         Cython and setuptools only work again on files that are newer than their last result. So a new copy has the
         times of the original files. In one that is there already, a file that is gone or changed can mean that it has
-        results from other code. Then all files get a new time, in the order of the old ones. The patched files are
-        newer in any case, but another ``setup.py`` can also change what is made from the other files.
+        results from other code. So can a removed file that is still there. Then all files get a new time, in the order
+        of the old ones. The patched files are newer in any case, but another ``setup.py`` can also change what is made
+        from the other files.
         """
         if self.is_in_place:
             return {}
@@ -53,7 +56,9 @@ class Copy:
         scripts = [place for place in patched if place.parent == self.out and place.suffix == ".py"]
         is_changed = is_new or not all(_has_code(place, patched[place]) for place in scripts)
         for place, what in self._files_in(self.source, (self.real_source, *self.real_source.parents)):
-            if isinstance(what, str):
+            if place in removed:
+                is_changed = is_changed or os.path.lexists(place)
+            elif isinstance(what, str):
                 files[place] = partial(_fill_link, what)
                 is_changed = is_changed or not os.path.islink(place) or os.readlink(place) != what
             elif what is None:
@@ -157,8 +162,10 @@ def _fill_link(leads_to: str, path: str) -> None:
     os.symlink(leads_to, path)
 
 
-def write(files: Mapping[Path, Writer | None]) -> None:
-    """Make files, and folders where there is None. If one of the files can't be written, none is.
+def write(files: Mapping[Path, Writer | None], removed: Collection[Path] = ()) -> None:
+    """Make files, and folders where there is None, and delete the ``removed`` files that are there.
+
+    If one of the files can't be written or deleted, none is.
 
     New files take the place of the old ones, instead of being written into them:
     uv links the files of an environment to its cache, and writing into one
@@ -169,24 +176,37 @@ def write(files: Mapping[Path, Writer | None]) -> None:
             if files.get(folder):
                 raise PatchError("can't be a folder, because there is a file or a link", str(folder))
     written: dict[Path, str] = {}
+    tried: dict[Path, str] = {}  # a file can be deleted from a folder where one can be made
     try:
         for path, fill in files.items():
             with in_words(path, "written"):
                 (path.parent if fill else path).mkdir(parents=True, exist_ok=True)
-                if not fill:
-                    continue
-                if stat.S_ISDIR(mode_of(path)) and not path.is_symlink():
-                    raise PatchError("can't be written, because it's a folder", str(path))
-                handle, written[path] = tempfile.mkstemp(dir=path.parent, prefix=_TEMPORARY)
-                os.close(handle)
-                fill(written[path])
+                if fill:
+                    written[path] = _temporary(path, "written")
+                    fill(written[path])
+        for path in removed:
+            with in_words(path, "removed"):
+                if mode_of(path) or path.is_symlink():
+                    tried[path] = _temporary(path, "removed")
         for path in [*written]:
             with in_words(path, "written"):
                 os.replace(written[path], path)
                 del written[path]
+        for path in tried:
+            with in_words(path, "removed"):
+                os.unlink(path)
     finally:
-        for temporary in written.values():
+        for temporary in (*written.values(), *tried.values()):
             Path(temporary).unlink(missing_ok=True)
+
+
+def _temporary(path: Path, done: str) -> str:
+    """A new, empty file in the folder of one that gets ``done``, like "written"."""
+    if stat.S_ISDIR(mode_of(path)) and not path.is_symlink():
+        raise PatchError(f"can't be {done}, because it's a folder", str(path))
+    handle, temporary = tempfile.mkstemp(dir=path.parent, prefix=_TEMPORARY)
+    os.close(handle)
+    return temporary
 
 
 #: What a build makes in the folder of a library.

@@ -17,7 +17,7 @@ from typing import Any, TypeVar
 __all__ = ["override", "add", "merge", "modify", "remove"]
 __all__ += ["replace", "insert_before", "insert_after", "replace_text", "rename"]
 __all__ += ["replace_line", "insert_line"]
-__all__ += ["add_file"]
+__all__ += ["add_file", "remove_file"]
 
 _T = TypeVar("_T")
 
@@ -115,3 +115,7 @@ def insert_line(line: int, code: str) -> None:
 
 def add_file() -> None:
     """Add this file to the library, with the code that is in it. It can't be there already."""
+
+
+def remove_file() -> None:
+    """Delete this file from the library. It has to be there, and the patch can't have other code."""

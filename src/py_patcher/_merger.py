@@ -162,8 +162,8 @@ class Merger:
     def _edit(self, node: Any) -> None:
         """Run a call like ``replace("a", "b")``."""
         name = self.patch.edit_of(node) or ""
-        if name == "add_file":
-            raise PatchError("add_file() is for the whole file, so it can't be in a function, class or block")
+        if name in ("add_file", "remove_file"):
+            raise PatchError(f"{name}() is for the whole file, so it can't be in a function, class or block")
         if not hasattr(self.place, name):
             raise PatchError(f"{name} goes on top of a function or class, as @{name}")
         around = self.place.edit(name, self.patch.arguments(node.value, name))

@@ -26,11 +26,12 @@ def patch_source(
     original_name: str = "<original>",
     patch_name: str = "<patch>",
     cython: bool = False,
-) -> str:
+) -> str | None:
     """The code of a file with a patch applied to it. The names are for error messages.
 
     ``original`` is None if there is no such file, which is right for a patch with
-    ``add_file()``. Raises PatchError if the patch doesn't fit the file.
+    ``add_file()``. The result is None if there is no such file any more, because the
+    patch has a ``remove_file()``. Raises PatchError if the patch doesn't fit the file.
     """
     return Patcher(original, patch, original_name, patch_name, cython).run()
 
@@ -51,8 +52,9 @@ class Patcher:
         self.patch = PatchFile(patch, patch_name, self.language)
         self.is_there = original is not None
         self.original_name = original_name
-        self.text = patch if self.patch.is_new_file else _clean(original or "")
-        tree = self.patch.tree if self.patch.is_new_file else self.language.read_file(self.text, original_name)
+        is_read = not (self.patch.is_new_file or self.patch.is_removed)  # the code of a removed file doesn't matter
+        self.text = _clean(original or "") if is_read else patch
+        tree = self.language.read_file(self.text, original_name) if is_read else self.patch.tree
         self.original = Original(self.text, tree, self.language, is_stub=original_name.endswith(".pyi"))
 
     @property
@@ -60,8 +62,8 @@ class Patcher:
         """Whether the patch says nothing about the file."""
         return self.patch.is_empty and not self.language.merged_comments(self._comments(self.patch.lines), [])
 
-    def run(self) -> str:
-        """Change the tree of the original, and return its code."""
+    def run(self) -> str | None:
+        """Change the tree of the original, and return its code. That is None if the patch removes the file."""
         limit = sys.getrecursionlimit()
         sys.setrecursionlimit(max(limit, 10_000))  # in a tree, a sum of 500 things is 500 levels deep
         try:
@@ -71,6 +73,8 @@ class Patcher:
                 names = {*names_set(tree), *names_set(self.patch.tree)}
                 self.patch.check_names(tree)
                 self._check_is_there()
+                if self.patch.is_removed:
+                    return None
                 if self.patch.is_new_file:
                     tree.body = self.patch.new(tree.body, names)
                 else:
@@ -84,6 +88,8 @@ class Patcher:
     def _check_is_there(self) -> None:
         if self.patch.is_new_file and self.is_there:
             raise PatchError(f"{self.original_name} is there already, so add_file() can't add it", self.patch.name)
+        if self.patch.is_removed and not self.is_there:
+            raise PatchError(f"there is no {self.original_name}, so remove_file() can't remove it", self.patch.name)
         if not (self.patch.is_new_file or self.is_there):
             message = f"there is no {self.original_name} to patch. For a new file, write add_file() at the top level"
             raise PatchError(f"{message} of the patch", self.patch.name)

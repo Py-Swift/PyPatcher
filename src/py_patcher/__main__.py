@@ -7,7 +7,7 @@ import sys
 from pathlib import Path
 
 from ._errors import PatchError
-from ._files import patch_files, patch_folder
+from ._files import apply_patches, patch_files
 from ._writing import is_same, old_c_files, other_files
 
 
@@ -21,13 +21,14 @@ def main(arguments: list[str] | None = None) -> int:
     options = parser.parse_args(arguments)
     patches, source, out = options.patches, options.source, options.source if options.in_place else options.out
     try:
-        patched = patch_folder(patches, source, out)
+        changed = apply_patches(patches, source, out)
     except PatchError as error:
         print(error, file=sys.stderr)
         return 1
-    for path in patched:
-        print(f"patched {path}")
-    if not patched:
+    for path, code in changed.items():
+        print(f"{'removed' if code is None else 'patched'} {path}")
+    patched = [path for path, code in changed.items() if code is not None]
+    if not changed:
         print(f"there {'is nothing in the' if patch_files(patches) else 'are no'} patch files in {patches}")
     if not is_same(out, source):
         print(f"copied all other files of {source} to {out}")

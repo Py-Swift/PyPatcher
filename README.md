@@ -363,8 +363,9 @@ cdef class Vector:
 ## Good to know
 
 - For a file that the library doesn't have yet, write `add_file()` at the top level of the patch. Everything in there is its code then.
+- To delete a file of the library, write `remove_file()` at the top level of the patch, and no other code. So if a `.pyx` takes over for a `.py`, the patch for the `.py` is just `remove_file()`, and the one for the `.pyx` has `add_file()`.
 - Files that aren't Python or Cython are ignored in a folder of patches.
-- With `-o`, a file that is in the folder already gets replaced. One that isn't in the library stays, and you get a note about it. So delete the folder first after you have deleted a patch with `add_file()`, or for another version of the library. Do that too if a patch for `setup.py` takes something out of the wheel, because the last build has left it in there.
+- With `-o`, a file that is in the folder already gets replaced, or deleted if its patch has `remove_file()`. One that isn't in the library stays, and you get a note about it. So delete the folder first after you have deleted a patch with `add_file()`, or for another version of the library. Do that too if a patch takes something out of the wheel, with `remove_file()` or in `setup.py`, because the last build has left it in there.
 - The C code that Cython has made from a file isn't patched, and you get a note if there is any. Most builds make it again, because the patched file is newer. If yours doesn't, delete the `.c` file in `the_lib-1.0`, and in the copy if you have one. If the build can't do without it, run `cython` on the patched `.pyx` after each run of `pypatcher`.
 - The copy of a git submodule has no `.git`. If the build takes the version from git, set `SETUPTOOLS_SCM_PRETEND_VERSION`, or use `--in-place`.
 - If it isn't clear what a patch means, you get an error that says what to write instead. For example, if a function sets `x` twice, a patch with just `x = 5` needs the line next to the one that you mean.

@@ -26,7 +26,17 @@ def patch_folder(patches: str | Path, source: str | Path, out: str | Path) -> li
     there already stays. If it's ``source`` itself, only the patched files are written.
 
     If any patch fails, nothing is written and the PatchError lists every failure. Returns the
-    paths of the patched and added files, inside of ``out``.
+    paths of the patched, added and removed files, inside of ``out``. The removed ones aren't
+    there any more.
+    """
+    return list(apply_patches(patches, source, out))
+
+
+def apply_patches(patches: str | Path, source: str | Path, out: str | Path) -> dict[Path, str | None]:
+    """Does the work of ``patch_folder()``.
+
+    Returns the code of the patched and added files by their paths inside of ``out``, and None
+    for the files that a ``remove_file()`` has deleted.
     """
     patches, source, out = Path(patches), Path(source), Path(out)
     for folder in (patches, source):
@@ -35,16 +45,16 @@ def patch_folder(patches: str | Path, source: str | Path, out: str | Path) -> li
                 raise PatchError("not a folder", str(folder))
     if not is_same(source, out):
         _check_out(out, source, patches)
-    results: dict[Path, str] = {}
+    results: dict[Path, str | None] = {}
     errors: list[PatchError] = []
     for patch in patch_files(patches):
         path = patch.relative_to(patches)
         try:
-            code = _patched(patch, source / path)
+            is_changed, code = _patched(patch, source / path)
         except PatchError as error:
             errors.append(error)
         else:
-            if code is not None:
+            if is_changed:
                 results[path] = code
     if errors:
         raise PatchError("\n".join(map(str, errors)))
@@ -53,12 +63,14 @@ def patch_folder(patches: str | Path, source: str | Path, out: str | Path) -> li
     for path in results:
         if (other := places.setdefault(copy.place(path), path)) != path:
             raise PatchError(f"this is for the same file as {patches / other}", str(patches / path))
-    files = copy.files({place: results[path] for place, path in places.items()})
-    for place, path in places.items():
-        like = source / path if (source / path).is_file() else patches / path
-        files[place] = partial(fill_code, results[path], like)
-    write(files)
-    return list(results)
+    patched = {place: code for place, path in places.items() if (code := results[path]) is not None}
+    removed = places.keys() - patched.keys()
+    files = copy.files(patched, removed)
+    for place, code in patched.items():
+        like = source / places[place] if (source / places[place]).is_file() else patches / places[place]
+        files[place] = partial(fill_code, code, like)
+    write(files, removed)
+    return results
 
 
 def _check_out(out: Path, source: Path, patches: Path) -> None:
@@ -93,8 +105,8 @@ def _files_in(folder: Path, outside: tuple[Path, ...] = ()) -> Iterator[Path]:
             raise PatchError(f"this link leads nowhere, there is no {path.readlink()}", str(path))
 
 
-def _patched(patch: Path, original: Path) -> str | None:
-    """The code of a patched file, None if the patch file has nothing in it."""
+def _patched(patch: Path, original: Path) -> tuple[bool, str | None]:
+    """Whether a patch file has something in it, and the code of the patched file then: None if it's removed."""
     with in_words(original, "read"):
         is_there = stat.S_ISREG(mode_of(original))
     code = _read(original) if is_there else None
@@ -103,7 +115,7 @@ def _patched(patch: Path, original: Path) -> str | None:
         raise PatchError("this is a patch file itself. The folder with the patches comes first", str(original))
     try:
         patcher = Patcher(code, text, str(original), str(patch), cython=patch.suffix in CYTHON)
-        return None if patcher.is_empty and is_there else patcher.run()
+        return (False, None) if patcher.is_empty and is_there else (True, patcher.run())
     except PatchError:
         raise
     except Exception as error:
